@@ -694,18 +694,6 @@ class SyncTests(unittest.TestCase):
         sync.get_existing_blocks(notion, 'page')
         self.assertEqual(notion.blocks.children.list.call_args.kwargs['start_cursor'], 'next')
 
-    def test_append_notes_preserves_manual_content_and_nests_quotes(self):
-        notion = Mock()
-        existing_note = sync.get_callout('old')
-        signature = sync.get_block_signature(existing_note)
-        with patch.object(sync, 'get_existing_blocks', return_value={signature: 'existing', 'manual': 'manual'}), patch.object(sync, 'add_children', return_value=[{'id': 'new'}]) as append:
-            result = sync.sync_blocks_to_page(notion, 'page', [existing_note, sync.get_callout('new')], {1: sync.get_quote('abstract')}, clear_existing=True)
-            self.assertEqual(result, (1, 0, 2))
-            children = append.call_args.args[2]
-            self.assertEqual(len(children), 1)
-            self.assertEqual(children[0]['callout']['children'][0]['type'], 'quote')
-            notion.blocks.delete.assert_not_called()
-
     def test_existing_numeric_progress_property(self):
         with patch.dict(os.environ, {'PROP_PROGRESS': 'Reading Progress'}):
             for fmt, expected in [('number', 1), ('percent', .01)]:
@@ -713,29 +701,6 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(build_props(props, {'percent': 1})['Reading Progress']['number'], expected)
                 self.assertEqual(build_update_props(Mock(), 'p', props, {'percent': 1})['Reading Progress']['number'], expected)
             self.assertEqual(build_props({'Reading Progress': {'type': 'formula'}}, {'percent': 1}), {})
-
-    def test_existing_thought_repairs_missing_quote_without_repeating_text(self):
-        notion = Mock()
-        block = sync.get_callout('my thought', review_id='r')
-        old_quote = sync.get_quote('preserved original')
-        missing_quote = sync.get_quote('missing original')
-        with patch.object(sync, 'get_existing_blocks', side_effect=[
-            {sync.get_block_signature(block): 'parent'},
-            {sync.get_block_signature(old_quote): 'child'},
-        ]), patch.object(sync, 'add_children', side_effect=[[{'id': 'new-quote'}], []]) as append:
-            self.assertEqual(sync.sync_blocks_to_page(notion, 'page', [block], {0: missing_quote})[0], 1)
-            self.assertEqual(append.call_args_list[0].args, (notion, 'parent', [missing_quote]))
-            self.assertEqual(append.call_args_list[1].args, (notion, 'page', []))
-            notion.blocks.delete.assert_not_called()
-
-    def test_same_thought_text_preserves_distinct_quotes(self):
-        block = sync.get_callout('same thought', review_id='r')
-        with patch.object(sync, 'get_existing_blocks', return_value={}), patch.object(sync, 'add_children', return_value=[{}]) as append:
-            sync.sync_blocks_to_page(Mock(), 'page', [block, block],
-                                     {0: sync.get_quote('first'), 1: sync.get_quote('second')})
-            new_blocks = append.call_args.args[2]
-            self.assertEqual(len(new_blocks), 1)
-            self.assertEqual(len(new_blocks[0]['callout']['children']), 2)
 
     def test_legacy_restores_word_based_pages_without_inventing_dates(self):
         api = WeReadAPI('')

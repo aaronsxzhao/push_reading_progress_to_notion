@@ -15,6 +15,15 @@ Notion notes are preserved; source deletions are not mirrored. Real reading
 percentage is written only to an existing numeric `Reading Progress` property
 (configurable via `PROP_PROGRESS`). Page counts and missing dates are not estimated.
 
+Note synchronization compares the full highlight or thought, including its quoted
+passage. Distinct official records are preserved even when their short comments
+are identical. Existing notes are matched across legacy chapter layouts, so a
+heading-level change does not duplicate them. Missing notes are inserted into the
+matching chapter; repeated chapter names use existing note context, with a separate
+section when the destination is ambiguous. Empty source sections are not added.
+The recurring sync never edits or deletes existing body blocks. Historical cleanup
+requires a separate source-verified repair, preserving user-authored content.
+
 ## Features
 
 - Syncs books, reading progress, and highlights to Notion

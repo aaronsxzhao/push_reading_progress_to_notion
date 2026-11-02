@@ -307,16 +307,25 @@ def get_existing_blocks(notion: Client, page_id: str) -> Dict[str, str]:
     return existing_blocks
 
 
-def add_children(notion: Client, page_id: str, children: list) -> list:
+def add_children(notion: Client, page_id: str, children: list, after: Optional[str] = None) -> list:
     """Append blocks to a page in chunks of 100 (Notion API limit). Returns result blocks."""
+    from notion_note_sync import api_payload
+    children = api_payload(children)
     results = []
     for i in range(0, len(children), 100):
         time.sleep(0.3)
         try:
-            resp = notion.blocks.children.append(
-                block_id=page_id, children=children[i:i + 100],
-            )
-            results.extend(resp.get("results", []))
+            batch = children[i:i + 100]
+            kwargs = {"block_id": page_id, "children": batch}
+            if after:
+                kwargs["after"] = after
+            resp = notion.blocks.children.append(**kwargs)
+            written = resp.get("results", [])
+            if len(written) != len(batch) or not all(b.get("id") for b in written):
+                raise RuntimeError("Notion append returned an incomplete result")
+            results.extend(written)
+            if after:
+                after = written[-1]["id"]
         except Exception as e:
             raise RuntimeError("Failed to append Notion blocks") from e
     return results
@@ -342,52 +351,14 @@ def sync_blocks_to_page(
     grandchild: Optional[Dict[int, Dict[str, Any]]] = None,
     clear_existing: bool = False,
 ) -> Tuple[int, int, int]:
-    """Append new notes by signature, preserving existing and user-written content.
-
-    clear_existing remains in the signature for callers but never erases pages.
-    Quotes are attached atomically as children of newly created callouts.
-    """
-    import copy
-    existing = get_existing_blocks(notion, page_id)
-    pending = {}
-    existing_quotes = {}
-    repaired_quotes = 0
-    to_add = []
-    for index, block in enumerate(new_blocks):
-        signature = get_block_signature(block)
-        quotes = []
-        if grandchild and index in grandchild and block.get("type") == "callout":
-            content = _extract_text_from_rich_text(grandchild[index]["quote"]["rich_text"])
-            quotes = [get_quote(content[i:i + 2000]) for i in range(0, len(content), 2000)]
-        if signature in existing:
-            if quotes:
-                parent_id = existing[signature]
-                if parent_id not in existing_quotes:
-                    existing_quotes[parent_id] = set(get_existing_blocks(notion, parent_id))
-                missing = []
-                for quote in quotes:
-                    quote_signature = get_block_signature(quote)
-                    if quote_signature not in existing_quotes[parent_id]:
-                        missing.append(quote)
-                        existing_quotes[parent_id].add(quote_signature)
-                repaired_quotes += len(add_children(notion, parent_id, missing))
-            continue
-        if signature in pending:
-            if quotes:
-                nested = pending[signature]["callout"].setdefault("children", [])
-                seen_quotes = {get_block_signature(quote) for quote in nested}
-                for quote in quotes:
-                    if get_block_signature(quote) not in seen_quotes:
-                        nested.append(quote)
-                        seen_quotes.add(get_block_signature(quote))
-            continue
-        block = copy.deepcopy(block)
-        if quotes:
-            block["callout"]["children"] = quotes
-        pending[signature] = block
-        to_add.append(block)
-    results = add_children(notion, page_id, to_add)
-    return len(results) + repaired_quotes, 0, len(existing)
+    """Insert missing source notes in their chapter; never edit/delete old content."""
+    from notion_note_sync import plan_insertions, prepare_blocks
+    prepared = prepare_blocks(new_blocks, grandchild, get_quote)
+    batches, existing_count = plan_insertions(notion, page_id, prepared)
+    added = 0
+    for after, blocks in batches:
+        added += len(add_children(notion, page_id, blocks, after=after))
+    return added, 0, existing_count
 
 
 def create_book_content_blocks(
@@ -403,8 +374,7 @@ def create_book_content_blocks(
       - grandchild: {block_index: quote_block} — blocks to nest inside
         the callout at that index (the highlighted passage under a note)
 
-    This matches the weread2notion two-pass pattern: first append children,
-    then use the returned block IDs to append grandchildren.
+    The sync planner combines these into atomic callouts with nested quotes.
     """
     children: list = []
     grandchild: Dict[int, Dict[str, Any]] = {}
@@ -431,31 +401,54 @@ def create_book_content_blocks(
             return
 
         for j in range(0, len(mark_text), 2000):
-            children.append(get_callout(
-                mark_text[j:j + 2000],
-                bookmark.get("style"),
-                bookmark.get("colorStyle"),
-                bookmark.get("reviewId"),
-            ))
+            block = get_callout(
+                mark_text[j:j + 2000], bookmark.get("style"),
+                bookmark.get("colorStyle"), bookmark.get("reviewId"),
+            )
+            source_id = bookmark.get("reviewId") or bookmark.get("bookmarkId")
+            if source_id:
+                kind = "review" if bookmark.get("reviewId") else "bookmark"
+                block["_weread_source_id"] = f"{kind}:{source_id}:{j}"
+            children.append(block)
 
         abstract = bookmark.get("abstract")
         if abstract:
             grandchild[len(children) - 1] = get_quote(abstract)
 
-    if chapter_info:
+    if chapter_info or any(b.get("chapterName") for b in bookmarks):
         children.append(get_table_of_contents())
 
-        by_chapter: Dict[int, list] = {}
+        by_chapter: Dict[str, list] = {}
         for bm in bookmarks:
-            uid = bm.get("chapterUid") or 0
+            uid = str(bm.get("chapterUid") or 0)
             by_chapter.setdefault(uid, []).append(bm)
 
-        for uid in sorted(by_chapter, key=str):
-            if uid in chapter_info:
-                ch = chapter_info[uid]
-                children.append(get_heading(ch.get("level", 2), ch.get("title", "")))
+        chapter_info = {str(uid): chapter for uid, chapter in (chapter_info or {}).items()}
+
+        def chapter_title(uid):
+            return chapter_info.get(uid, {}).get("title") or next(
+                (b.get("chapterName") for b in by_chapter[uid] if b.get("chapterName")), "")
+
+        def chapter_order(uid):
+            chapter = chapter_info.get(uid, {})
+            value = chapter.get("chapterIdx", next(
+                (b["chapterIdx"] for b in by_chapter[uid] if b.get("chapterIdx") is not None), uid))
+            named = 1 if chapter_title(uid) else 0
+            try:
+                return (named, int(value), uid)
+            except (ValueError, TypeError):
+                return (named, 0, uid)
+
+        for uid in sorted(by_chapter, key=chapter_order):
+            ch = chapter_info.get(uid, {})
+            title = chapter_title(uid)
+            heading_index = len(children)
+            if title:
+                children.append(get_heading(ch.get("level", 2), title))
             for bm in by_chapter[uid]:
                 _add_bookmark(bm)
+            if title and len(children) == heading_index + 1:
+                children.pop()
     else:
         for bm in bookmarks:
             _add_bookmark(bm)
@@ -475,8 +468,8 @@ def create_book_content_blocks(
             if not content:
                 continue
             title = ""
-            if chapter_info and uid in chapter_info:
-                title = chapter_info[uid].get("title", f"章节 {uid}")
+            if chapter_info and str(uid) in chapter_info:
+                title = chapter_info[str(uid)].get("title", f"章节 {uid}")
             else:
                 title = f"章节 {uid}"
             children.append(get_callout(f"{title}: {content}", None, None, None))
@@ -495,6 +488,8 @@ def create_book_content_blocks(
                     item.get("colorStyle"),
                     review.get("reviewId"),
                 ))
+                if review.get("reviewId"):
+                    children[-1]["_weread_source_id"] = f"review:{review['reviewId']}:{j}"
 
     return children, grandchild
 
