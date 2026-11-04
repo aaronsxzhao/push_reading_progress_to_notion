@@ -73,11 +73,18 @@ class WeReadGateway:
                 data = response.json()
             except ValueError:
                 data = None
-            # The official gateway reports quota errors as HTTP 499 / -2014.
-            limited = response.status_code == 429 or (
-                isinstance(data, dict) and data.get("errcode", data.get("errCode")) in (-2014, "-2014")
-            )
-            if limited:
+            if isinstance(data, dict) and "upgrade_info" in data:
+                raise RuntimeError(
+                    f"WeRead Skills upgrade required (client {SKILL_VERSION}); "
+                    "review https://github.com/Tencent/WeChatReading/tree/main/skills "
+                    "and update the official contract before syncing"
+                )
+            codes = [data.get(k) for k in ("errcode", "errCode")] if isinstance(data, dict) else []
+            limited = response.status_code == 429 or any(code in (-2014, "-2014") for code in codes)
+            # Statistics can also return HTTP 499 without a business error code.
+            transient_stats = (api_name == "/readdata/detail" and response.status_code == 499
+                               and all(code in (None, 0, "0") for code in codes))
+            if limited or transient_stats:
                 if attempt < 3:
                     delay = 60 * (2 ** attempt)
                     retry_after = response.headers.get("Retry-After")
@@ -90,23 +97,24 @@ class WeReadGateway:
                                 delay = max(delay, parsedate_to_datetime(retry_after).timestamp() - time.time())
                             except (ValueError, TypeError, OverflowError):
                                 pass
-                    print(f"[API] {api_name} rate limited (HTTP {response.status_code}); "
+                    reason = "rate limited" if limited else "temporarily unavailable"
+                    print(f"[API] {api_name} {reason} (HTTP {response.status_code}); "
                           f"waiting {delay:g} seconds and slowing subsequent requests")
                     self._cool_down(delay)
                     continue
+                if transient_stats:
+                    raise RuntimeError("WeRead statistics returned HTTP 499 after four attempts")
                 raise RuntimeError("WeRead request quota exceeded after retries; try again later")
             if response.status_code >= 500 and attempt < 3:
                 time.sleep(2 ** attempt)
                 continue
+            if response.status_code == 499 and isinstance(data, dict):
+                for code in codes:
+                    if code not in (None, 0, "0"):
+                        raise RuntimeError(f"WeRead {api_name}: HTTP 499, business error {code}")
             response.raise_for_status()
             if not isinstance(data, dict):
                 raise RuntimeError(f"WeRead {api_name}: invalid response")
-            if "upgrade_info" in data:
-                raise RuntimeError(
-                    f"WeRead Skills upgrade required (client {SKILL_VERSION}); "
-                    "review https://github.com/Tencent/WeChatReading/tree/main/skills "
-                    "and update the official contract before syncing"
-                )
             for key in ("errcode", "errCode"):
                 if data.get(key) not in (None, 0, "0"):
                     raise RuntimeError(f"WeRead {api_name}: {key}={data[key]}")

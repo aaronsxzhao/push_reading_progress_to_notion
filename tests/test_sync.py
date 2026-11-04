@@ -96,6 +96,29 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(self.api.get_shelf()[1], [])
             cooldown.assert_called_once_with(60)
 
+    def test_statistics_499_without_business_code_recovers(self):
+        failure = self.response(None, 499)
+        failure.json.side_effect = ValueError('not JSON')
+        self.api.session.post.side_effect = [failure, self.response({'readTimes': {}})]
+        with patch.object(WeReadGateway, '_cool_down') as cooldown:
+            self.assertEqual(self.api.call('/readdata/detail'), {'readTimes': {}})
+        cooldown.assert_called_once_with(60)
+
+    def test_persistent_statistics_499_stops_after_four_attempts(self):
+        self.api.session.post.return_value = self.response({}, 499)
+        with patch.object(WeReadGateway, '_cool_down') as cooldown:
+            with self.assertRaisesRegex(RuntimeError, '499 after four attempts'):
+                self.api.call('/readdata/detail')
+        self.assertEqual([c.args[0] for c in cooldown.call_args_list], [60, 120, 240])
+
+    def test_statistics_499_upgrade_or_explicit_error_does_not_retry(self):
+        for data in [{'upgrade_info': {}, 'errcode': -2014}, {'errCode': -2012}]:
+            with self.subTest(data=data), patch.object(WeReadGateway, '_cool_down') as cooldown:
+                self.api.session.post.return_value = self.response(data, 499)
+                with self.assertRaises(RuntimeError):
+                    self.api.call('/readdata/detail')
+                cooldown.assert_not_called()
+
     def test_repeated_quota_error_fails(self):
         self.api.session.post.return_value = self.response({'errcode': -2014}, 499)
         with patch.object(WeReadGateway, '_cool_down'):
