@@ -72,7 +72,7 @@ class GatewayTests(unittest.TestCase):
         self.api.session.post.return_value = self.response({'books': []})
         self.api.call('/shelf/sync', count=20)
         kwargs = self.api.session.post.call_args.kwargs
-        self.assertEqual(kwargs['json'], {'api_name': '/shelf/sync', 'skill_version': '1.0.5', 'count': 20})
+        self.assertEqual(kwargs['json'], {'api_name': '/shelf/sync', 'skill_version': '1.0.6', 'count': 20})
         self.assertEqual(kwargs['timeout'], 30)
 
     def test_business_errors_and_upgrade_stop(self):

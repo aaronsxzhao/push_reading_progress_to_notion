@@ -1,4 +1,4 @@
-"""Official WeRead Skills 1.0.5 gateway, independent of browser cookies.
+"""Official WeRead Skills 1.0.6 gateway, independent of browser cookies.
 
 Contract: https://github.com/Tencent/WeChatReading/tree/main/skills
 Use documented fields and observed optional fields; missing pages/dates stay unknown.
@@ -18,7 +18,7 @@ import requests
 from config import env, translate_genres
 
 GATEWAY = "https://i.weread.qq.com/api/agent/gateway"
-SKILL_VERSION = "1.0.5"
+SKILL_VERSION = "1.0.6"
 CST = timezone(timedelta(hours=8))
 
 
