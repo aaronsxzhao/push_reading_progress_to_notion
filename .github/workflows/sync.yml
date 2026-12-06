@@ -4,12 +4,17 @@ on:
   workflow_dispatch:  # Manual trigger from GitHub UI
     inputs:
       book_ids:
-        description: 'Optional comma-separated book IDs for resuming a partial sync; empty syncs all books'
+        description: 'Optional comma-separated book IDs to repair; empty uses the regular batch'
         required: false
         default: ''
         type: string
+      full_sync:
+        description: 'Manually scan every book (instead of the regular batch)'
+        required: false
+        default: false
+        type: boolean
       heatmap_only:
-        description: 'Only refresh heatmap (skip book sync)'
+        description: 'Only refresh heatmap (same job as Refresh WeRead Heatmap)'
         required: false
         default: false
         type: boolean
@@ -18,18 +23,22 @@ on:
   schedule:
     - cron: '0 2,10 * * *'  # Daily at 10:00 and 18:00 Asia/Shanghai; GitHub may delay dispatch
 
-concurrency:
-  group: weread-notion-sync
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
   sync:
+    if: ${{ !inputs.heatmap_only }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: weread-notion-sync
+      queue: max
     timeout-minutes: 90
     env:
       WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
       WEREAD_AUTO_REFRESH_COOKIES: 0
       WEREAD_MAX_WORKERS: 2
+      WEREAD_REQUEST_INTERVAL: '3'
       WEREAD_CHAPTER_CACHE_DIR: .cache/weread-chapters
       TZ: Asia/Shanghai
     
@@ -97,9 +106,11 @@ jobs:
         "
 
     - name: Run sync
-      if: ${{ !inputs.heatmap_only }}
       env:
         WEREAD_BOOK_IDS: ${{ inputs.book_ids }}
+        WEREAD_INCREMENTAL_SYNC: ${{ !inputs.full_sync && !inputs.book_ids && '1' || '0' }}
+        GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        COOKIE_GIST_ID: ${{ secrets.COOKIE_GIST_ID }}
         NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
         NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
         WEREAD_COOKIES: ${{ env.WEREAD_COOKIES || secrets.WEREAD_COOKIES }}
@@ -115,13 +126,10 @@ jobs:
         path: .cache/weread-chapters
         key: weread-chapters-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
-    - name: Refresh heatmap from official statistics
-      env:
-        GH_TOKEN: ${{ secrets.GH_TOKEN }}
-        COOKIE_GIST_ID: ${{ secrets.COOKIE_GIST_ID }}
-      run: |
-        if [ -n "$WEREAD_API_KEY" ] && [ -n "$GH_TOKEN" ] && [ -n "$COOKIE_GIST_ID" ]; then
-          python3 -u scripts/compute_heatmap.py
-        else
-          echo "Heatmap refresh skipped: requires WEREAD_API_KEY, GH_TOKEN and COOKIE_GIST_ID"
-        fi
+  heatmap:
+    if: ${{ inputs.heatmap_only }}
+    uses: ./.github/workflows/heatmap.yml
+    secrets:
+      WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      COOKIE_GIST_ID: ${{ secrets.COOKIE_GIST_ID }}

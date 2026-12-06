@@ -1,10 +1,12 @@
+import json
+import os
 import sys
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from compute_heatmap import compute_official, summarize, CST
+from compute_heatmap import compute_official, push_to_gist, summarize, CST
 
 
 class HeatmapTests(unittest.TestCase):
@@ -107,3 +109,13 @@ class HeatmapTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'source failed'):
             compute_official(api, cache)
         self.assertEqual(cache['days'], {})
+
+    def test_gist_confirms_the_heatmap_payload(self):
+        data = {"updatedAt": "2026-01-01T12:00:00+08:00", "days": {"2026-01-01": 120}}
+        stale = {**data, "days": {}}
+        with patch.dict(os.environ, {"GH_TOKEN": "synthetic", "COOKIE_GIST_ID": "synthetic"}), \
+             patch("requests.patch") as publish:
+            for written, expected in [(stale, False), (data, True)]:
+                response = {"files": {"heatmap_data.json": {"content": json.dumps(written)}}}
+                publish.return_value = Mock(status_code=200, **{"json.return_value": response})
+                self.assertEqual(push_to_gist(data), expected)

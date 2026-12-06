@@ -89,16 +89,25 @@ creating another copy. Notes sync to that canonical page. Empty redundant aliase
 are checked and moved to recoverable trash; unique content and personal fields
 are never discarded automatically.
 
-The cloud job allows up to 90 minutes for paced requests and quota backoff.
-For a partial recovery, the manual workflow accepts `book_ids` as a comma-separated
-list of stable IDs. Only those current shelf/notebook books are processed; unknown
-IDs abort before writes. Leave it empty for the normal complete daily sync.
+GitHub's regular 10:00 and 18:00 (Asia/Shanghai) runs use the official shelf
+and notebook lists to plan up to 16 detailed book checks. Previously failed
+or interrupted checks go first, followed by new books and changes signalled by
+the official lists. The oldest checks rotate through the remaining slots, with
+up to four reserved for this purpose when the priority list is full. Rotating
+checks also catch changes that the overview cannot signal, such as a text edit
+that leaves the counts unchanged. Each request starts at least three seconds
+after the previous start. When quota retries are exhausted, the batch stops.
 
-GitHub caches only public chapter metadata, never credentials, reading positions
-or personal notes. It expires after seven days and refreshes immediately if the
-current chapter UID is absent. Reading progress, highlights and thoughts still
-come from fresh API calls on every sync. Quiet periods gradually restore request
-pacing after quota backoff; server retry delays are still honored.
+The existing Gist stores keyed fingerprints and queue progress, not book titles,
+IDs, positions or notes. A book stays queued until its Notion sync succeeds. For
+manual recovery, set `book_ids` to a comma-separated list of current WeRead IDs.
+Leave it empty for the regular batch or select `full_sync` for an explicit scan
+of every book. GitHub's separate chapter cache contains only public metadata.
+
+`Refresh WeRead Heatmap` runs separately at 10:25 and 18:25 (Asia/Shanghai) and
+can also run on demand. Book sync and heatmap jobs share a queue so their
+requests do not run at the same time. A book sync failure cannot skip the
+heatmap workflow.
 
 ## Stable book identity
 

@@ -22,6 +22,10 @@ SKILL_VERSION = "1.0.6"
 CST = timezone(timedelta(hours=8))
 
 
+class WeReadRateLimitError(RuntimeError):
+    """The official gateway is still rate limiting after bounded retries."""
+
+
 class WeReadGateway:
     # Local pacing policy, not an official published quota. Shared within a process.
     _request_lock = Lock()
@@ -104,7 +108,7 @@ class WeReadGateway:
                     continue
                 if transient_stats:
                     raise RuntimeError("WeRead statistics returned HTTP 499 after four attempts")
-                raise RuntimeError("WeRead request quota exceeded after retries; try again later")
+                raise WeReadRateLimitError("WeRead request quota exceeded after retries; try again later")
             if response.status_code >= 500 and attempt < 3:
                 time.sleep(2 ** attempt)
                 continue
@@ -167,13 +171,13 @@ class WeReadGateway:
         data, shelf, progress = self.get_shelf()
         books = list(shelf)
         ids = {str(item.get("book", item.get("bookInfo", item)).get("bookId")) for item in books}
-        for item in self.get_notebooks():
-            book_id = str(item["bookId"])
+        notebooks = {str(item["bookId"]): item for item in self.get_notebooks()}
+        for book_id, item in notebooks.items():
             if book_id not in ids:
                 books.append({"book": {**item.get("book", {}), "bookId": book_id}})
                 ids.add(book_id)
         print(f"[API] Including {len(books) - len(shelf)} books with notes outside the shelf")
-        return data, books, progress
+        return {**data, "notebooks_by_book_id": notebooks}, books, progress
 
     def get_reviews(self, book_id):
         items, seen_cursors, seen_ids = [], {0}, set()

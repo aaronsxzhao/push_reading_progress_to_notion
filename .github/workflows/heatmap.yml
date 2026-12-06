@@ -1,0 +1,45 @@
+name: Refresh WeRead Heatmap
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      WEREAD_API_KEY:
+        required: true
+      GH_TOKEN:
+        required: true
+      COOKIE_GIST_ID:
+        required: true
+  schedule:
+    - cron: '25 2,10 * * *'  # 10:25 and 18:25 Asia/Shanghai
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: weread-notion-sync
+      queue: max
+    env:
+      WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      COOKIE_GIST_ID: ${{ secrets.COOKIE_GIST_ID }}
+      WEREAD_REQUEST_INTERVAL: '3'
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - name: Refresh heatmap from official statistics
+        run: |
+          if [ -z "$WEREAD_API_KEY" ] || [ -z "$GH_TOKEN" ] || [ -z "$COOKIE_GIST_ID" ]; then
+            echo "Heatmap refresh requires WEREAD_API_KEY, GH_TOKEN and COOKIE_GIST_ID"
+            exit 1
+          fi
+          python3 -u scripts/compute_heatmap.py

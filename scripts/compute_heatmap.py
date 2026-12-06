@@ -233,7 +233,11 @@ def push_to_gist(data: dict) -> bool:
             timeout=15,
         )
         if r.status_code == 200:
-            print("Heatmap data pushed to Gist")
+            published = r.json().get("files", {}).get("heatmap_data.json", {})
+            if published.get("truncated") or json.loads(published.get("content") or "null") != data:
+                print("Heatmap Gist did not confirm the published data")
+                return False
+            print(f"Heatmap data pushed to Gist and verified (updatedAt={data['updatedAt']})")
             return True
         print(f"Gist update failed: {r.status_code}")
     except Exception as e:

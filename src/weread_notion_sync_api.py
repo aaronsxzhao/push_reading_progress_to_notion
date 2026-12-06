@@ -51,7 +51,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from notion_client import Client
 from weread_api import WeReadAPI
-from weread_gateway import WeReadGateway, create_weread_client
+from weread_gateway import WeReadGateway, WeReadRateLimitError, create_weread_client
+from weread_sync_queue import GistSyncState, SyncQueue
 from config import (
     env,
     PROP_TITLE, PROP_AUTHOR, PROP_STATUS, PROP_CURRENT_PAGE, PROP_TOTAL_PAGE,
@@ -616,7 +617,8 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         raise RuntimeError("No book entries returned; sync aborted without writing to Notion")
     
     # A stable ID list can resume a partial run without reprocessing successes.
-    all_book_items = filter_requested_books(all_book_items, env("WEREAD_BOOK_IDS", ""))
+    requested_ids = env("WEREAD_BOOK_IDS")
+    all_book_items = filter_requested_books(all_book_items, requested_ids)
 
     # Filter by test book title if specified (for troubleshooting)
     if test_book_title:
@@ -650,9 +652,18 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
     # A book can appear in multiple upstream shelf/statistics collections. Never
     # let two workers race to create the same Notion book.
     all_book_items = list({str(item["bookId"]): item for item in all_book_items if item.get("bookId")}.values())
-    total_to_process = len(all_book_items)
     # Read once before workers start; legacy titles can share a WeRead book ID.
     existing_by_book_id = index_weread_pages(notion, database_id, db_props)
+    queue = None
+    if (isinstance(client, WeReadGateway) and env("WEREAD_INCREMENTAL_SYNC") == "1"
+            and not requested_ids and not test_book_title and not (limit and limit > 0)):
+        state_store = GistSyncState(env("GH_TOKEN"), env("COOKIE_GIST_ID"))
+        queue = SyncQueue(state_store.load(), env("WEREAD_API_KEY"), database_id)
+        all_book_items = queue.plan(all_book_items, shelf_data["notebooks_by_book_id"], existing_by_book_id)
+        # Save before any book writes. If the job is interrupted, the selected
+        # books remain queued and existing Notion upserts can be safely retried.
+        state_store.save(queue.state)
+    total_to_process = len(all_book_items)
     
     # Get max workers from env or use default (5 parallel workers)
     max_workers = int(env("WEREAD_MAX_WORKERS", "5"))
@@ -660,6 +671,8 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         max_workers = 1
     if max_workers > 20:
         max_workers = 20  # Cap at 20 to avoid overwhelming the API
+    if queue is not None:
+        max_workers = 1
     
     print(f"\n{'='*60}")
     print(f"[PROGRESS] Processing {total_to_process} book(s) with {max_workers} parallel workers...")
@@ -797,6 +810,7 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         except Exception as e:
             error_msg = str(e)
             result["error"] = error_msg
+            result["rate_limited"] = isinstance(e, WeReadRateLimitError)
             # Check if it's a cookie/auth error
             if "401" in error_msg or "LOGIN" in error_msg.upper() or "expired" in error_msg.lower():
                 result["cookie_error"] = True
@@ -807,16 +821,15 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         result["time"] = time.time() - book_start_time
         return result
     
-    # Process books in parallel
-    book_items_with_index = [(i+1, item) for i, item in enumerate(all_book_items)]
-    
+    book_items_with_index = list(enumerate(all_book_items, start=1))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Submit all tasks
-        future_to_book = {executor.submit(process_single_book, item): item for item in book_items_with_index}
-        
-        # Process results as they complete
-        for future in as_completed(future_to_book):
-            result = future.result()
+        if queue is None:
+            futures = [executor.submit(process_single_book, item) for item in book_items_with_index]
+            results = (future.result() for future in as_completed(futures))
+        else:
+            # Start only one book at a time so a quota failure can stop new requests.
+            results = map(process_single_book, book_items_with_index)
+        for result in results:
             if result is None:
                 continue
             
@@ -826,6 +839,8 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
             
             if result["success"]:
                 synced_count += 1
+                if queue is not None:
+                    queue.complete(book_id)
                 book_data = result["book_data"]
                 book_time = result["time"]
                 with print_lock:
@@ -850,16 +865,19 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
                           f"⏱️  {elapsed:.1f}s elapsed | 📊 {rate:.1f} books/s | "
                           f"⏳ ~{eta:.0f}s remaining\n")
             
-            # Stop after first book if limit is 1
-            if limit == 1 and processed_count >= 1:
-                # Cancel remaining tasks
-                for future in future_to_book:
-                    future.cancel()
+            if queue is not None and result.get("rate_limited"):
+                print(f"[QUEUE] WeRead quota exhausted; {total_to_process - processed_count} remaining "
+                      "selected books will be tried in a later run")
                 break
-    
+
+    if queue is not None:
+        state_store.save(queue.state)
+        pending = sum(bool(record["pending"]) for record in queue.state["books"].values())
+        print(f"[QUEUE] Saved sync state with {pending} books pending")
+
     total_time = time.time() - start_time
     print(f"\n{'='*60}")
-    print(f"[COMPLETE] Processed {total_to_process} books | Synced: {synced_count} | Errors: {error_count}")
+    print(f"[COMPLETE] Processed {processed_count} books | Synced: {synced_count} | Errors: {error_count}")
     if cookie_error_count > 0:
         print(f"          ⚠️  Cookie/Auth Errors: {cookie_error_count}")
     if total_to_process > 0:
