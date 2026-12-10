@@ -124,7 +124,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_public_metadata_reused_until_shelf_revision_changes(self):
         cover = 'https://cdn.weread.qq.com/yuewen_123/icon.jpg'
-        book = {'book': {'title': 'Book', 'cover': cover, 'updateTime': 123}}
+        book = {'book': {'title': 'Book', 'cover': cover, 'updateTime': 123, 'finishReading': 1}}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}):
             self.api.call = Mock(return_value={'bookId': 123, 'title': 'Book', 'cover': cover,
                                                'wordCount': 1234, 'private': 'never cached'})
@@ -135,6 +135,17 @@ class GatewayTests(unittest.TestCase):
             book['book']['updateTime'] += 1
             self.api.get_book_info('123', book, True)
             self.assertEqual(self.api.call.call_count, 2)
+
+    def test_book_info_is_always_fresh_when_the_shelf_cannot_confirm_completion(self):
+        cover = 'https://cdn.weread.qq.com/yuewen_123/icon.jpg'
+        book = {'book': {'title': 'Book', 'cover': cover}}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}):
+            self.api.call = Mock(side_effect=[{'title': 'Book', 'cover': cover},
+                                              {'title': 'Book', 'cover': cover, 'finishReading': 1}])
+            self.api.get_book_info('123', book, True)
+            self.assertEqual(self.api.get_book_info('123', book, True)['finishReading'], 1)
+            self.assertEqual(self.api.call.call_count, 2)
+            self.assertFalse(list(Path(directory).glob('*.json')))
 
     def test_rate_limit_retry(self):
         self.api.session.post.side_effect = [self.response({}, 429), self.response({'books': []})]

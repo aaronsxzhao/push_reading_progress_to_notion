@@ -292,6 +292,9 @@ class WeReadGateway:
 
     def get_book_info(self, book_id, book_item, use_cache):
         shelf = (book_item or {}).get("book", {})
+        # /book/info can be the only endpoint carrying finishReading. Reuse
+        # its public metadata only when the live shelf already confirms completion.
+        use_cache = use_cache and shelf.get("finishReading") == 1
         revision = hashlib.sha256(json.dumps(
             [shelf.get(key) for key in ("title", "author", "updateTime", "cover")],
             separators=(",", ":"), sort_keys=True,
