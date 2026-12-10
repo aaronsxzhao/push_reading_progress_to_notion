@@ -146,6 +146,12 @@ def compute_official(api, previous=None):
         for timestamp, seconds in buckets.items():
             date = datetime.fromtimestamp(int(timestamp), CST)
             if date.year != year or date.date() > now.date() or not isinstance(seconds, (int, float)) or seconds < 0:
+                print(f"[DIAG] Annual reading buckets: current_year={year == now.year}; "
+                      f"offset_from_requested_year={date.year - year}; "
+                      f"future={date.date() > now.date()}; value_type={type(seconds).__name__}; "
+                      f"value_sign={('zero' if seconds == 0 else 'negative' if seconds < 0 else 'positive') if type(seconds) in (int, float) else 'unknown'}; "
+                      f"timestamp_at_midnight={date.hour == date.minute == date.second == 0}; "
+                      f"days_from_today={(date.date() - now.date()).days if date.date() > now.date() else 0}")
                 raise RuntimeError("Invalid official daily reading bucket")
             if seconds:
                 days[date.strftime("%Y-%m-%d")] = seconds

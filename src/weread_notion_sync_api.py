@@ -22,6 +22,8 @@ import os
 import sys
 import time
 import hashlib
+import json
+import re
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -50,6 +52,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 
 from notion_client import Client
+from notion_client.errors import HTTPResponseError
 from weread_api import WeReadAPI
 from weread_gateway import WeReadGateway, WeReadRateLimitError, create_weread_client
 from weread_sync_queue import GistSyncState, SyncQueue
@@ -323,12 +326,32 @@ def add_children(notion: Client, page_id: str, children: list, after: Optional[s
             resp = notion.blocks.children.append(**kwargs)
             written = resp.get("results", [])
             if len(written) != len(batch) or not all(b.get("id") for b in written):
-                raise RuntimeError("Notion append returned an incomplete result")
+                raise RuntimeError(
+                    f"Notion append response: sent={len(batch)} returned={len(written)} "
+                    f"has_more={bool(resp.get('has_more'))} ids={sum(bool(b.get('id')) for b in written)}"
+                )
             results.extend(written)
             if after:
                 after = written[-1]["id"]
-        except Exception as e:
-            raise RuntimeError("Failed to append Notion blocks") from e
+        except HTTPResponseError as e:
+            try:
+                body = json.loads(e.body)
+            except ValueError:
+                body = {}
+            message = str(body.get("message", "")).lower()
+            path = re.search(r"(body\.children(?:\[\d+\]|\.[a-z_]+)+)", message)
+            signals = [term for term in ("2000", "after", "500kb", "length", "rate", "free blocks",
+                                        "permission", "emoji", "invalid", "conflict", "archived",
+                                        "unicode", "block limit", "children", "content", "retry")
+                       if term in message]
+            extra = body.get("additional_data") or {}
+            plan_limit = "block_limit" in extra
+            code = getattr(e.code, "value", e.code)
+            raise RuntimeError(
+                f"Failed to append Notion blocks (HTTP {e.status}, {code}, sent={len(batch)}, "
+                f"anchored={bool(after)}, schema_path={path[0] if path else '-'}, "
+                f"signals={','.join(signals)}, workspace_limit={plan_limit})"
+            ) from e
     return results
 
 
