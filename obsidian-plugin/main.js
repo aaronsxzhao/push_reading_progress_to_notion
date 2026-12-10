@@ -159,7 +159,14 @@ function bookBody(book, rendered) {
 }
 function bookFilename(book) {
   let title = book.title.replace(/[\\/:*?"<>|\[\]#^\x00-\x1f\x7f]/g, '_').replace(/[. ]+$/g, '').trim() || '未命名';
-  while (new TextEncoder().encode(title).length > 110) title = Array.from(title).slice(0, -1).join('');
+  let bytes = 0, end = 0;
+  for (const char of title) {
+    const point = char.codePointAt(0);
+    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    if (bytes > 110) break;
+    end += char.length;
+  }
+  title = title.slice(0, end);
   return `【自动摘录】${title}.md`;
 }
 
@@ -177,7 +184,12 @@ class NotionReader {
       try {
         this.requestCount++;
         response = await this.request({ url: 'https://api.notion.com/v1' + path, method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + this.token, 'Notion-Version': API_VERSION, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}), throw: false });
-      } catch (_) { fail('network', '无法连接 Notion，请检查网络后重试。'); }
+      } catch (_) {
+        this.check();
+        if (attempt >= 2) fail('network', '无法连接 Notion，请检查网络后重试。');
+        await this.wait((2 ** attempt) * 1000);
+        continue;
+      }
       this.check();
       if (response.status === 429 || response.status >= 500) {
         if (attempt === 3) fail('retry', 'Notion 暂时繁忙，已保留本地内容，请稍后重试。');
@@ -243,15 +255,30 @@ class NotionReader {
     }
     return blocks;
   }
-  async readBook(page) {
+  async readBook(page, includeSegments = false) {
     const id = cleanId(page.id);
-    const before = await this.api('/pages/' + id);
+    let before = isWereadPage(page) && Number.isFinite(Date.parse(page.last_edited_time))
+      ? page : await this.api('/pages/' + id);
     if (!isWereadPage(before)) fail('changed', '此书已归档或来源发生变化，本地文件保持不变。');
-    const blocks = await this.tree(id);
-    const after = await this.api('/pages/' + id);
-    if (!isWereadPage(after) || before.last_edited_time !== after.last_edited_time) fail('changed', 'Notion 正在更新这本书，稍后重新打开或手动同步即可。');
-    return { book: describePage(after), rendered: renderBlocks(blocks),
-      segments: blocks.map(block => renderBlocks([block])).filter(part => part.markdown.trim()) };
+    const initial = describePage(before);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const blocks = await this.tree(id);
+      const after = await this.api('/pages/' + id);
+      if (!isWereadPage(after)) fail('changed', '此书已归档或来源发生变化，本地文件保持不变。');
+      const book = describePage(after);
+      if (book.pageId !== initial.pageId || book.bookKey !== initial.bookKey) fail('changed', '书籍标识正在变化，已跳过。');
+      if (before.last_edited_time === after.last_edited_time) {
+        if (!includeSegments) return { book, rendered: renderBlocks(blocks) };
+        const parts = blocks.map(block => renderBlocks([block]));
+        const segments = parts.filter(part => part.markdown.trim());
+        return { book, segments, rendered: {
+          markdown: segments.map(part => part.markdown).join('\n\n'),
+          count: parts.reduce((sum, part) => sum + part.count, 0),
+        } };
+      }
+      before = after;
+    }
+    fail('changed', '这本书在读取期间仍有变化，请稍后同步。');
   }
   async readGroup(items) {
     // Fully read every alias before writing: failure cannot erase an older
@@ -263,7 +290,7 @@ class NotionReader {
     }
     const reads = [];
     for (const item of items) {
-      const result = await this.readBook(item.page);
+      const result = await this.readBook(item.page, true);
       if (result.book.bookKey !== item.book.bookKey) fail('changed', '书籍标识正在变化，已跳过。');
       reads.push({ ...result, explicit: !!plain(item.page.properties?.['WeRead Book ID']?.rich_text) });
     }
@@ -279,13 +306,14 @@ class NotionReader {
       }
     }
     return { book: { ...primary.book, edited: reads.map(r => r.book.edited).sort().at(-1),
-      sourcePageIds: reads.map(r => r.book.pageId) }, rendered: { markdown: parts.join('\n\n'), count } };
+      sourcePageIds: reads.map(r => r.book.pageId) }, rendered: { markdown: parts.join('\n\n'), count },
+      versions: new Map(reads.map(r => [r.book.pageId, r.book.edited])) };
   }
 }
 
 // IO adapter uses Vault APIs in production; the same logic is exercised by tests.
 class ExcerptStore {
-  constructor(io, sourceId) { this.io = io; this.sourceId = sourceId; }
+  constructor(io, sourceId) { this.io = io; this.sourceId = sourceId; this.indexMemo = new Map(); }
   async folders() {
     const found = [];
     for (const file of this.io.files()) {
@@ -317,13 +345,21 @@ class ExcerptStore {
     return path;
   }
   async index(root) {
-    const found = [];
+    const found = [], next = new Map();
     for (const file of this.io.files()) {
-      if (!isUnder(file.path, root) || !file.path.endsWith('.md') || file.path.endsWith('/' + MARKER_NAME)) continue;
-      const text = await this.io.read(file.path);
-      const parsed = parseManaged(text);
-      if (parsed?.meta.sourceId === this.sourceId) found.push({ path: file.path, text, ...parsed });
+      const path = file.path;
+      if (!isUnder(path, root) || !path.endsWith('.md') || path.endsWith('/' + MARKER_NAME)) continue;
+      const version = this.io.revision?.(file);
+      let entry = version == null ? null : this.indexMemo.get(path);
+      if (!entry || entry.version !== version) {
+        const text = await this.io.read(path);
+        const parsed = parseManaged(text);
+        entry = { version, file: parsed?.meta.sourceId === this.sourceId ? { path, text, ...parsed } : null };
+      }
+      if (version != null && path === file.path && version === this.io.revision?.(file)) next.set(path, entry);
+      if (entry.file) found.push(entry.file);
     }
+    this.indexMemo = next;
     return found;
   }
   async write(root, book, rendered) {
@@ -336,7 +372,7 @@ class ExcerptStore {
     const existing = matches[0];
     if (!existing && rendered.count === 0) return 'empty';
     const body = bookBody(book, rendered);
-    const next = await packManaged(body, { sourceId: this.sourceId, pageId: book.pageId, bookKey: book.bookKey, sourceEdited: book.edited });
+    const pack = () => packManaged(body, { sourceId: this.sourceId, pageId: book.pageId, bookKey: book.bookKey, sourceEdited: book.edited });
     const path = root + '/' + bookFilename(book);
     if (existing) {
       if (await digest(existing.body) !== existing.meta.bodyHash) fail('manual_edit', `《${book.title}》的自动摘录已被修改，已保留你的内容并跳过。`);
@@ -348,6 +384,7 @@ class ExcerptStore {
         if (this.io.exists(path)) fail('occupied', `《${book.title}》的目标文件已经存在，未重命名或覆盖。`);
         await this.io.rename(existing.path, path, existing.text);
       }
+      const next = await pack();
       await this.io.process(path, current => {
         if (current !== existing.text) fail('concurrent', `《${book.title}》在同步期间发生变化，本次未覆盖。`);
         return next;
@@ -355,7 +392,7 @@ class ExcerptStore {
       return 'updated';
     }
     if (this.io.exists(path)) fail('occupied', `《${book.title}》的目标文件已经存在，未覆盖。`);
-    await this.io.create(path, next);
+    await this.io.create(path, await pack());
     return 'created';
   }
 }
@@ -452,6 +489,7 @@ class ExcerptsPlugin extends Plugin {
     this.device = this.app.loadLocalStorage(Core.PLUGIN_ID + '-device') || {};
     this.running = false; this.epoch = 0; this.disposed = false; this.lastStarted = 0;
     this.reportListeners = new Set();
+    this.fileRevisions = new WeakMap(); this.revisionClock = 0;
     this.report = { summary: '尚未同步', details: [] };
     this.addSettingTab(new ExcerptsSettings(this.app, this));
     this.addCommand({ id: 'sync-now', name: '立即同步 Notion 摘录', callback: () => this.sync(true) });
@@ -464,7 +502,12 @@ class ExcerptsPlugin extends Plugin {
       else this.schedule();
     });
     this.registerDomEvent(window, 'focus', () => this.schedule());
+    const changedFile = file => {
+      if (file instanceof TFile) this.fileRevisions.set(file, ++this.revisionClock);
+    };
+    for (const event of ['create', 'modify']) this.registerEvent(this.app.vault.on(event, changedFile));
     this.registerEvent(this.app.vault.on('rename', file => {
+      changedFile(file);
       // No sync on rename. Only invalidate an in-flight run so old paths cannot be reused.
       if (file instanceof TFolder || file.name === Core.MARKER_NAME) this.epoch++;
     }));
@@ -512,6 +555,11 @@ class ExcerptsPlugin extends Plugin {
     };
     return {
       files: () => vault.getFiles(),
+      revision: entry => {
+        const stat = entry.stat;
+        if (!stat || !Number.isFinite(stat.mtime) || !Number.isFinite(stat.size)) return null;
+        return `${stat.mtime}:${stat.size}:${this.fileRevisions.get(entry) || 0}`;
+      },
       exists: path => !!vault.getAbstractFileByPath(path),
       read: path => vault.read(file(path)),
       create: (path, data) => { check(); return vault.create(path, data); },
@@ -618,21 +666,26 @@ class ExcerptsPlugin extends Plugin {
       for (const [bookKey, items] of groups) {
         check(); number++;
         const item = items[0];
-        this.setReport(`正在核对 ${number}/${groups.size}：${item.book.title}`);
+        if (number === 1 || number % 16 === 0) this.setReport(`正在核对 ${number}/${groups.size}：${item.book.title}`);
         try {
           const stamp = await cache.stamp(items);
           const hit = !forceFull && await cache.hit(items, stamp, initialFiles, root);
           if (hit) { counts[hit]++; continue; }
-          delete cache.data.entries[bookKey];
-          this.saveDevice();
+          if (cache.data.entries[bookKey]) {
+            delete cache.data.entries[bookKey];
+            this.saveDevice();
+          }
+          this.setReport(`正在读取 ${number}/${groups.size}：${item.book.title}`);
           counts.fetched++;
-          const { book, rendered } = await reader.readGroup(items);
+          const { book, rendered, versions } = await reader.readGroup(items);
           check();
           // Fail closed if the page's source identity changed during the read.
           if (book.bookKey !== item.book.bookKey) throw new Core.SyncError('changed', '书籍标识正在变化，已跳过。');
           const outcome = await store.write(root, book, rendered);
           counts[outcome]++;
-          await cache.remember(items, stamp, await store.index(root), root, outcome);
+          if (items.every(item => item.book.edited === (versions?.get(item.book.pageId) ?? book.edited))) {
+            await cache.remember(items, stamp, await store.index(root), root, outcome);
+          }
           this.saveDevice();
         } catch (error) {
           if (['cancelled', 'folder_changed', 'auth', 'network', 'retry'].includes(error.code)) throw error;

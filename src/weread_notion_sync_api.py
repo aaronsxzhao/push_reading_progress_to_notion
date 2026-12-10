@@ -54,6 +54,8 @@ from notion_client.errors import HTTPResponseError
 from weread_api import WeReadAPI
 from weread_gateway import WeReadGateway, WeReadRateLimitError, create_weread_client
 from weread_sync_queue import GistSyncState, SyncQueue
+from weread_identity import book_id_string
+from notion_transport import SyncNotionClient
 from config import (
     env,
     PROP_TITLE, PROP_AUTHOR, PROP_STATUS, PROP_CURRENT_PAGE, PROP_TOTAL_PAGE,
@@ -63,8 +65,22 @@ from config import (
 
 # Reuse Notion helpers
 from weread_notion_sync import (
-    get_db_properties, prop_exists, build_props, find_page_by_title, upsert_page, index_weread_pages
+    get_db_properties, prop_exists, build_props, find_page_by_title, upsert_page, index_weread_pages,
+    is_weread_page, weread_cover_book_id
 )
+
+
+def notion_text(content):
+    """Limit each rich-text item without splitting a Unicode character."""
+    parts, start, units = [], 0, 0
+    for i, char in enumerate(content):
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > 2000:
+            parts.append({"type": "text", "text": {"content": content[start:i]}})
+            start, units = i, 0
+        units += width
+    parts.append({"type": "text", "text": {"content": content[start:]}})
+    return parts
 
 
 # Helper functions for creating Notion blocks
@@ -79,14 +95,7 @@ def get_heading(level: int, content: str) -> Dict[str, Any]:
     return {
         "type": heading,
         heading: {
-            "rich_text": [
-                {
-                    "type": "text",
-                    "text": {
-                        "content": content,
-                    },
-                }
-            ],
+            "rich_text": notion_text(content),
             "color": "default",
             "is_toggleable": False,
         },
@@ -103,12 +112,7 @@ def get_quote(content: str) -> Dict[str, Any]:
     return {
         "type": "quote",
         "quote": {
-            "rich_text": [
-                {
-                    "type": "text",
-                    "text": {"content": content},
-                }
-            ],
+            "rich_text": notion_text(content),
             "color": "default",
         },
     }
@@ -151,14 +155,7 @@ def get_callout(content: str, style: Optional[int] = None, color_style: Optional
     return {
         "type": "callout",
         "callout": {
-            "rich_text": [
-                {
-                    "type": "text",
-                    "text": {
-                        "content": content,
-                    },
-                }
-            ],
+            "rich_text": notion_text(content),
             "icon": {"emoji": emoji},
             "color": color,
         },
@@ -310,13 +307,11 @@ def get_existing_blocks(notion: Client, page_id: str) -> Dict[str, str]:
 
 
 def add_children(notion: Client, page_id: str, children: list, after: Optional[str] = None) -> list:
-    """Append blocks to a page in chunks of 100 (Notion API limit). Returns result blocks."""
-    from notion_note_sync import api_payload
+    """Append complete note blocks within Notion's request limits."""
+    from notion_note_sync import api_payload, append_batches
     children = api_payload(children)
     results = []
-    for i in range(0, len(children), 100):
-        time.sleep(0.3)
-        batch = children[i:i + 100]
+    for batch in append_batches(children):
         kwargs = {"block_id": page_id, "children": batch}
         if after:
             kwargs["after"] = after
@@ -356,11 +351,18 @@ def sync_blocks_to_page(
     new_blocks: list,
     grandchild: Optional[Dict[int, Dict[str, Any]]] = None,
     clear_existing: bool = False,
+    *,
+    book_id: Optional[str] = None,
 ) -> Tuple[int, int, int]:
     """Insert missing source notes in their chapter; never edit/delete old content."""
     from notion_note_sync import plan_insertions, prepare_blocks
     prepared = prepare_blocks(new_blocks, grandchild, get_quote)
     batches, existing_count = plan_insertions(notion, page_id, prepared)
+    if batches and book_id:
+        page = notion.pages.retrieve(page_id=page_id)
+        if (not is_weread_page(page) or page.get("archived") or page.get("in_trash")
+                or weread_cover_book_id(page) != book_id):
+            raise RuntimeError("Notion page identity changed while planning note writes")
     added = 0
     for after, blocks in batches:
         added += len(add_children(notion, page_id, blocks, after=after))
@@ -560,18 +562,21 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
             book_id = book_item["bookId"]
             book_info = book_item
         
+        book_id = book_id_string(book_id)
+        if not book_id and isinstance(client, WeReadGateway):
+            raise RuntimeError("WeRead catalog contains a missing or invalid book ID")
         if book_id and book_info:
             if book_item.get("finishReading") == 1:
                 book_info = {**book_info, "finishReading": 1}
             books_map[book_id] = {
-                "book": book_info,
+                "book": {**books_map.get(book_id, {}).get("book", {}), **book_info},
                 "has_full_info": True
             }
     
     # Build a map of book_id -> progress from bookProgress
     progress_map = {}
     for progress_item in book_progress_list:
-        book_id = progress_item.get("bookId")
+        book_id = book_id_string(progress_item.get("bookId"))
         if book_id:
             progress_map[book_id] = progress_item
     
@@ -669,7 +674,16 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         # books remain queued and existing Notion upserts can be safely retried.
         state_store.save(queue.state)
     total_to_process = len(all_book_items)
-    
+    notebooks = shelf_data.get("notebooks_by_book_id", {})
+    trust_notes = queue is not None and shelf_data.get("notebook_counts_verified") is True
+    zero_notes = {"noteCount": 0, "reviewCount": 0}
+    # Sample one zero-count entry with full reads each round to catch inconsistent summaries.
+    audit_notes = next((str(item["bookId"]) for item in all_book_items
+                        if trust_notes and any(type(n) is int and n == 0 for n in (
+                            notebooks.get(str(item["bookId"]), zero_notes).get("noteCount"),
+                            notebooks.get(str(item["bookId"]), zero_notes).get("reviewCount"),
+                        ))), None)
+
     # Get max workers from env or use default (5 parallel workers)
     max_workers = int(env("WEREAD_MAX_WORKERS", "5"))
     if max_workers < 1:
@@ -708,18 +722,31 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
             "time": 0
         }
         
+        nonlocal trust_notes
         try:
             with print_lock:
                 print(f"[{i}/{total_to_process}] 📖 Processing book {book_id}...")
-            
-            # Create a new client instance for this thread (thread-safe)
-            # Use current_cookies which may have been refreshed by main client
-            # Disable auto_refresh in threads - main client handles refresh
-            thread_client = create_weread_client(current_cookies, auto_refresh=False)
-            
-            # Get book data (this is where the work happens)
-            book_data = thread_client.get_single_book_data(book_id, book_item)
-            
+
+            if queue is not None:
+                overview = notebooks.get(str(book_id), zero_notes) if trust_notes else None
+                book_data = client.get_single_book_data(
+                    str(book_id), book_item,
+                    overview=overview if (str(book_id) != audit_notes and str(book_id) in existing_by_book_id
+                                          and str(book_id) not in queue.recovery_ids) else None,
+                    use_cache=True,
+                )
+                if overview is not None and str(book_id) == audit_notes:
+                    bookmarks = book_data.get("bookmarks", [])
+                    has_highlights = any(not note.get("reviewId") for note in bookmarks)
+                    has_reviews = bool(book_data.get("summary_reviews")) or any(note.get("reviewId") for note in bookmarks)
+                    if ((type(overview.get("noteCount")) is int and overview["noteCount"] == 0 and has_highlights)
+                            or (type(overview.get("reviewCount")) is int and overview["reviewCount"] == 0 and has_reviews)):
+                        trust_notes = False
+                        print("[API] Notebook counts disagreed with the detailed read; using full note reads")
+            else:
+                thread_client = create_weread_client(current_cookies, auto_refresh=False)
+                book_data = thread_client.get_single_book_data(book_id, book_item)
+
             if book_data:
                 book_data["book_id"] = str(book_id)
                 bookmarks = book_data.get("bookmarks", [])
@@ -787,6 +814,7 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
                                 notion, page_id, blocks,
                                 grandchild=grandchild,
                                 clear_existing=clear_existing,
+                                book_id=str(book_id) if isinstance(client, WeReadGateway) else None,
                             )
                             with print_lock:
                                 if is_new:
@@ -846,6 +874,8 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
                 synced_count += 1
                 if queue is not None:
                     queue.complete(book_id)
+                    if synced_count % 4 == 0 and processed_count < total_to_process:
+                        state_store.save(queue.state)
                 book_data = result["book_data"]
                 book_time = result["time"]
                 with print_lock:
@@ -879,6 +909,10 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
         state_store.save(queue.state)
         pending = sum(bool(record["pending"]) for record in queue.state["books"].values())
         print(f"[QUEUE] Saved sync state with {pending} books pending")
+        if type(getattr(client, "request_count", None)) is int:
+            print(f"[API] {client.request_count} WeRead requests | "
+                  f"Skipped {client.skipped_note_requests} empty note requests | "
+                  f"Reused {client.metadata_cache_hits} book descriptions")
 
     total_time = time.time() - start_time
     print(f"\n{'='*60}")
@@ -980,7 +1014,7 @@ def main():
     if not WEREAD_COOKIES and not env("WEREAD_API_KEY"):
         raise SystemExit("Missing WEREAD_API_KEY (recommended) or WEREAD_COOKIES")
     
-    notion = Client(auth=NOTION_TOKEN)
+    notion = SyncNotionClient(auth=NOTION_TOKEN)
     db_props = get_db_properties(notion, NOTION_DATABASE_ID)
     db_props = ensure_sync_properties(notion, NOTION_DATABASE_ID, db_props)
     

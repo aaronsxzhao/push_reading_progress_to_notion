@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import math
 import time
 
 import requests
@@ -21,8 +22,29 @@ class GistSyncState:
         self.url = f"https://api.github.com/gists/{gist_id}"
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
+    def request(self, send, **kwargs):
+        # The only write replaces the same named file with the same bytes. It
+        # is safe to retry inside the workflow's serialized concurrency group.
+        for attempt in range(3):
+            delay = 2 ** attempt
+            try:
+                response = send(self.url, headers=self.headers, timeout=20, **kwargs)
+                if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    return response
+                try:
+                    retry_after = float(response.headers.get("Retry-After", ""))
+                    if not math.isfinite(retry_after) or retry_after > 60:
+                        return response
+                    delay = max(delay, retry_after)
+                except ValueError:
+                    pass
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == 2:
+                    raise RuntimeError("Cannot reach GitHub Gist to persist the sync queue") from None
+            time.sleep(delay)
+
     def load(self):
-        response = requests.get(self.url, headers=self.headers, timeout=20)
+        response = self.request(requests.get)
         if response.status_code != 200:
             raise RuntimeError(f"Cannot read WeRead sync queue from Gist (HTTP {response.status_code})")
         entry = response.json()["files"].get(STATE_FILE)
@@ -33,10 +55,8 @@ class GistSyncState:
         return json.loads(entry["content"])
 
     def save(self, state):
-        response = requests.patch(
-            self.url, headers=self.headers, timeout=20,
-            json={"files": {STATE_FILE: {"content": json.dumps(state, separators=(",", ":"))}}},
-        )
+        response = self.request(requests.patch,
+                                json={"files": {STATE_FILE: {"content": json.dumps(state, separators=(",", ":"))}}})
         if response.status_code != 200:
             raise RuntimeError(f"Cannot save WeRead sync queue to Gist (HTTP {response.status_code})")
 
@@ -102,6 +122,7 @@ class SyncQueue:
         rolling = [candidate for _, candidate in sorted(audit, key=lambda pair: pair[0])]
         selected = first + rolling[:batch_size - len(first)]
 
+        self.recovery_ids = {str(candidate[0]["bookId"]) for _, candidate in pending}
         self.state["books"] = current
         self.state["round"] += 1
         for item, key, fingerprint in selected:

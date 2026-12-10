@@ -1,6 +1,7 @@
 """Append-only, chapter-aware note reconciliation; never rewrite user blocks."""
 
 import copy
+import json
 from collections import Counter, defaultdict
 
 HEADINGS = {"heading_1", "heading_2", "heading_3"}
@@ -19,15 +20,19 @@ def matching_text(block):
 
 def list_blocks(notion, parent_id):
     """Complete reads only: a failed/truncated read must not become an empty page."""
-    result, cursor, seen = [], None, set()
+    result, cursor, seen, ids = [], None, set(), set()
     while True:
         args = {"block_id": parent_id, "page_size": 100}
         if cursor:
             args["start_cursor"] = cursor
         response = notion.blocks.children.list(**args)
-        if not isinstance(response.get("results"), list):
-            raise RuntimeError("Notion block response missing results")
-        result.extend(response["results"])
+        if not isinstance(response.get("results"), list) or type(response.get("has_more")) is not bool:
+            raise RuntimeError("Notion block response missing pagination data")
+        for block in response["results"]:
+            if not block.get("id") or block["id"] in ids:
+                raise RuntimeError("Notion block response contains a repeated or missing ID")
+            ids.add(block["id"])
+            result.append(block)
         if not response.get("has_more"):
             return result
         cursor = response.get("next_cursor")
@@ -36,14 +41,20 @@ def list_blocks(notion, parent_id):
         seen.add(cursor)
 
 
-def note_key(block, children=()):
-    """Include role and full quote structure, not just short comment text."""
+def note_prefix(block):
+    """Candidate match without fetching nested quotes."""
     kind = block.get("type")
     data = block.get(kind, {})
     role = data.get("icon", {}).get("emoji", "") if kind == "callout" else ""
     # Highlight style/color changes do not create a second copy of the same text.
     role = "thought" if role == "✍️" else "highlight" if kind == "callout" else role
-    return kind, role, matching_text(block), tuple(note_key(child, child.get(child.get("type"), {}).get("children", ())) for child in children)
+    return kind, role, matching_text(block)
+
+
+def note_key(block, children=()):
+    """Include role and full quote structure, not just short comment text."""
+    return (*note_prefix(block), tuple(note_key(child, child.get(child.get("type"), {}).get("children", ()))
+                                       for child in children))
 
 
 def api_payload(block):
@@ -54,6 +65,25 @@ def api_payload(block):
         return {key: api_payload(value) for key, value in block.items()
                 if not key.startswith("_weread_")}
     return block
+
+
+def append_batches(blocks):
+    """Honor both Notion's child-array and request-body limits."""
+    batch, size, total = [], 0, 0
+    for block in blocks:
+        length = len(json.dumps(block, ensure_ascii=True, separators=(",", ":"))) + 1
+        children = block.get(block["type"], {}).get("children", [])
+        count = 1 + len(children)
+        if length > 450_000 or len(children) > 100:
+            raise ValueError("One Notion note exceeds the safe request limit; existing notes retained")
+        if len(batch) == 100 or size + length > 450_000 or total + count > 950:
+            yield batch
+            batch, size, total = [], 0, 0
+        batch.append(block)
+        size += length
+        total += count
+    if batch:
+        yield batch
 
 
 def prepare_blocks(blocks, grandchild, quote_factory):
@@ -75,8 +105,9 @@ def plan_insertions(notion, page_id, incoming):
     attach another quote to a matching short phrase, or delete/edit old blocks.
     """
     existing = list_blocks(notion, page_id)
-    wanted_text = {matching_text(b) for b in incoming if b.get("type") == "callout"}
-    counts = Counter()
+    wanted = {note_prefix(b) for b in incoming if b.get("type") == "callout"}
+    wanted_nested = {note_prefix(b) for b in incoming if b.get("callout", {}).get("children")}
+    counts, by_chapter = Counter(), Counter()
     regions = defaultdict(list)
     context = ""
     region = {"after": None, "notes": 0, "keys": set()}
@@ -89,10 +120,15 @@ def plan_insertions(notion, page_id, incoming):
             regions[context].append(region)
             continue
         region["after"] = block["id"]
-        if kind == "callout" and matching_text(block) in wanted_text:
-            children = list_blocks(notion, block["id"]) if block.get("has_children") else []
-            counts[note_key(block, children)] += 1
-            region["keys"].add(note_key(block, children))
+        if kind == "callout":
+            prefix = note_prefix(block)
+            nested = block.get("has_children")
+            if prefix in wanted and (not nested or prefix in wanted_nested):
+                children = list_blocks(notion, block["id"]) if nested else []
+                key = note_key(block, children)
+                counts[key] += 1
+                by_chapter[(context, key)] += 1
+                region["keys"].add(key)
         if kind != "table_of_contents":
             region["notes"] += 1
 
@@ -100,7 +136,7 @@ def plan_insertions(notion, page_id, incoming):
     groups, current = [], {"title": "", "heading": None, "notes": [], "keys": set()}
     groups.append(current)
     toc = None
-    seen_source = set()
+    seen_source, source_counts = set(), Counter()
     for block in incoming:
         kind = block.get("type")
         if kind == "table_of_contents":
@@ -118,10 +154,29 @@ def plan_insertions(notion, page_id, incoming):
             if source_id in seen_source:
                 continue
             seen_source.add(source_id)
-        if counts[key]:
-            counts[key] -= 1
-        else:
-            current["notes"].append(block)
+        source_counts[key] += 1
+        current["notes"].append((key, block))
+
+    # Assign all chapter matches before using the legacy cross-chapter fallback.
+    # The fallback is only safe for one unambiguous occurrence of a source note.
+    for group in groups:
+        unmatched = []
+        for key, block in group["notes"]:
+            chapter_key = group["title"], key
+            if by_chapter[chapter_key]:
+                by_chapter[chapter_key] -= 1
+                counts[key] -= 1
+            else:
+                unmatched.append((key, block))
+        group["notes"] = unmatched
+    for group in groups:
+        additions = []
+        for key, block in group["notes"]:
+            if source_counts[key] == counts[key] == 1:
+                counts[key] -= 1
+            else:
+                additions.append(block)
+        group["notes"] = additions
 
     batches = []
     toc_exists = any(b.get("type") == "table_of_contents" for b in existing)

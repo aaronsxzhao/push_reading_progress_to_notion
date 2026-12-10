@@ -11,6 +11,7 @@ from notion_client.errors import APIErrorCode, APIResponseError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import weread_notion_sync_api as sync
 from notion_note_sync import block_text
+from notion_transport import SyncNotionClient
 
 
 class FakeNotion:
@@ -95,6 +96,23 @@ class NoteReconciliationTests(unittest.TestCase):
         self.assertEqual(sync.sync_blocks_to_page(n, 'page', incoming, clear_existing=True)[0], 0)
         self.assertEqual(n.rows, before)
 
+    def test_same_passage_in_two_chapters_keeps_the_exact_match(self):
+        one, two = sync.get_heading(2, 'one'), sync.get_heading(2, 'two')
+        note = sync.get_callout('same passage')
+        n = FakeNotion([one, two, note])
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', [one, note, two, note])[0], 1)
+        self.assertEqual([block_text(block) for block in n.rows['page']], ['one', 'same passage', 'two', 'same passage'])
+
+    def test_large_unicode_note_is_reconciled_without_truncation(self):
+        text = '读📘' * 1700
+        block = sync.get_callout(text)
+        for item in block['callout']['rich_text']:
+            self.assertLessEqual(len(item['text']['content'].encode('utf-16-le')) // 2, 2000)
+        n = FakeNotion()
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', [block])[0], 1)
+        self.assertEqual(block_text(n.rows['page'][0]), text)
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', [block])[0], 0)
+
     def test_existing_short_phrase_is_never_used_as_quote_parent(self):
         n = FakeNotion([thought('mark', 'manual quote', 'old')])
         parent = n.rows['page'][0]['id']
@@ -144,6 +162,22 @@ class NoteReconciliationTests(unittest.TestCase):
             sync.sync_blocks_to_page(n, "page", [sync.get_callout("private text")])
         self.assertNotIn("private text", str(failure.exception))
         self.assertEqual(n.rows["page"], [])
+
+    def test_transport_retries_query_and_rejected_write_but_not_ambiguous_write(self):
+        notion = SyncNotionClient(auth='synthetic')
+        for status, method, path, retry in [(503, 'POST', 'databases/db/query', True),
+                                            (503, 'PATCH', 'blocks/book/children', False),
+                                            (429, 'PATCH', 'blocks/book/children', True)]:
+            with self.subTest(status=status, method=method):
+                response = httpx.Response(status, json={}, headers={'Retry-After': '3'})
+                error = APIResponseError(response, 'transient', APIErrorCode.RateLimited)
+                with patch.object(SyncNotionClient, '_wait'), patch('notion_client.Client.request', side_effect=[error, {}]) as request:
+                    if retry:
+                        self.assertEqual(notion.request(path, method), {})
+                    else:
+                        with self.assertRaises(APIResponseError):
+                            notion.request(path, method)
+                    self.assertEqual(request.call_count, 2 if retry else 1)
 
     def test_quote_read_failure_never_writes(self):
         n = FakeNotion([thought('mark', 'quote', 'r')])

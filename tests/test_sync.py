@@ -20,26 +20,34 @@ class GatewayTests(unittest.TestCase):
     def test_chapter_cache_reuses_metadata_but_refreshes_new_positions(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}):
             self.api.call = Mock(return_value={'chapters': [{'chapterUid': 1, 'title': 'First', 'wordCount': 5500, 'paid': True}]})
-            self.api.get_chapters('book', 1)
-            self.api.get_chapters('book', 1)
+            self.api.get_chapters('123', 1)
+            self.api.get_chapters('123', 1)
             self.api.call.assert_called_once()
             self.assertNotIn('paid', next(Path(directory).glob('*.json')).read_text())
             self.api.call.return_value = {'chapters': [{'chapterUid': 2, 'title': 'New', 'wordCount': 6600}]}
-            self.assertEqual(self.api.get_chapters('book', 2)[0]['title'], 'New')
+            self.assertEqual(self.api.get_chapters('123', 2)[0]['title'], 'New')
             self.assertEqual(self.api.call.call_count, 2)
             for path in Path(directory).glob('*.json'):
                 path.write_text('{invalid')
-            self.api.get_chapters('book', 2)
+            self.api.get_chapters('123', 2)
             self.assertEqual(self.api.call.call_count, 3)
 
     def test_chapter_cache_expires_after_a_week(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}), patch('weread_gateway.time.time') as now:
             self.api.call = Mock(return_value={'chapters': [{'chapterUid': 1, 'wordCount': 5500}]})
             now.return_value = 1000000
-            self.api.get_chapters('book')
+            self.api.get_chapters('123')
             now.return_value += 7 * 86400
-            self.api.get_chapters('book')
+            self.api.get_chapters('123')
             self.assertEqual(self.api.call.call_count, 2)
+
+    def test_private_import_does_not_cache_chapters(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}):
+            self.api.call = Mock(return_value={'chapters': [{'chapterUid': 1, 'title': 'Private', 'wordCount': 100}]})
+            self.api.get_chapters('imported-id')
+            self.api.get_chapters('imported-id')
+            self.assertEqual(self.api.call.call_count, 2)
+            self.assertFalse(list(Path(directory).glob('*.json')))
 
     def test_pacing_recovers_only_after_quiet_period(self):
         with patch.object(WeReadGateway, '_adaptive_interval', 30), patch.object(WeReadGateway, '_last_limited_at', 100), patch.object(WeReadGateway, '_last_recovery_at', 0), patch('weread_gateway.time.monotonic') as now:
@@ -76,12 +84,57 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(kwargs['timeout'], 30)
 
     def test_business_errors_and_upgrade_stop(self):
-        for data in [{'errcode': -2012}, {'errCode': -2013}, {'upgrade_info': {}},
-                     {'upgrade_info': {}, 'books': [{'bookId': '1', 'title': 'Book'}]}, []]:
+        for data in [{'errcode': -2012}, {'errCode': -2013}, {'upgrade_info': {}}, []]:
             with self.subTest(data=data):
                 self.api.session.post.return_value = self.response(data)
                 with self.assertRaises(RuntimeError):
                     self.api.call('/shelf/sync')
+
+    def test_upgrade_advice_with_a_valid_payload_uses_the_first_reply(self):
+        self.api.session.post.return_value = self.response({'upgrade_info': {}, 'books': []})
+        self.assertEqual(self.api.get_shelf()[1], [])
+        self.api.session.post.assert_called_once()
+
+    def test_notebook_total_must_agree_with_complete_unique_listing(self):
+        for second, verified in [('2', True), ('1', False)]:
+            with self.subTest(second=second):
+                self.api.call = Mock(side_effect=[
+                    {'totalBookCount': 2, 'books': [{'bookId': 1, 'sort': 30}], 'hasMore': 1},
+                    {'totalBookCount': 2, 'books': [{'bookId': second}], 'hasMore': 0},
+                ])
+                self.api.get_notebooks()
+                self.assertIs(self.api.notebook_counts_verified, verified)
+                self.assertEqual(self.api.call.call_args.kwargs['lastSort'], 30)
+
+    def test_skip_only_explicit_zero_note_categories(self):
+        self.api.call = Mock(return_value={'updated': [], 'chapters': []})
+        self.api.get_notes('123', {'noteCount': None, 'reviewCount': 0})
+        self.api.call.assert_called_once_with('/book/bookmarklist', bookId='123')
+        self.api.call.reset_mock()
+        self.api.get_notes('123', {'noteCount': 0, 'reviewCount': 0})
+        self.api.call.assert_not_called()
+
+    def test_wrong_book_is_rejected_before_using_progress_or_notes(self):
+        self.api.call = Mock(return_value={'bookId': '124', 'book': {'progress': 50}})
+        with self.assertRaisesRegex(RuntimeError, 'different book'):
+            self.api.get_read_info('123')
+        self.api.call.return_value = {'updated': [{'bookmarkId': 'a', 'bookId': '124'}]}
+        with self.assertRaisesRegex(RuntimeError, 'different book'):
+            self.api.get_notes('123', {'reviewCount': 0})
+
+    def test_public_metadata_reused_until_shelf_revision_changes(self):
+        cover = 'https://cdn.weread.qq.com/yuewen_123/icon.jpg'
+        book = {'book': {'title': 'Book', 'cover': cover, 'updateTime': 123}}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'WEREAD_CHAPTER_CACHE_DIR': directory}):
+            self.api.call = Mock(return_value={'bookId': 123, 'title': 'Book', 'cover': cover,
+                                               'wordCount': 1234, 'private': 'never cached'})
+            self.assertEqual(self.api.get_book_info('123', book, True)['wordCount'], 1234)
+            cached = self.api.get_book_info('123', book, True)
+            self.assertNotIn('private', cached)
+            self.api.call.assert_called_once_with('/book/info', bookId='123')
+            book['book']['updateTime'] += 1
+            self.api.get_book_info('123', book, True)
+            self.assertEqual(self.api.call.call_count, 2)
 
     def test_rate_limit_retry(self):
         self.api.session.post.side_effect = [self.response({}, 429), self.response({'books': []})]
@@ -550,6 +603,25 @@ class SyncTests(unittest.TestCase):
         notion.databases.query.assert_called_once()
         notion.pages.create.assert_not_called()
         notion.pages.update.assert_not_called()
+
+    def test_weread_refuses_when_the_linked_id_disappears_before_write(self):
+        schema, fields, page = self.weread_match_fixture()
+        notion = Mock()
+        notion.pages.retrieve.return_value = page('ebook', book_id='unknown')
+        with self.assertRaisesRegex(ValueError, 'ID changed'):
+            upsert_page(notion, 'db', schema, fields, [page('ebook')])
+        notion.pages.retrieve.assert_called_once_with(page_id='ebook')
+        notion.pages.update.assert_not_called()
+
+    def test_multiple_legacy_editions_block_ambiguous_title_matching(self):
+        schema, fields, page = self.weread_match_fixture()
+        notion = Mock()
+        notion.databases.query.return_value = {'results': [page('edition1', book_id='unknown'),
+                                                            page('edition2', book_id='unknown')]}
+        with self.assertRaisesRegex(ValueError, 'Multiple unlinked'):
+            upsert_page(notion, 'db', schema, fields, [])
+        notion.pages.retrieve.assert_not_called()
+        notion.pages.create.assert_not_called()
 
     def test_weread_rechecks_source_before_write_and_requires_source_schema(self):
         schema, fields, page = self.weread_match_fixture()

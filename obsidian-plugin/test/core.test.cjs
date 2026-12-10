@@ -219,12 +219,20 @@ test('page being edited during a fetch is not written', async () => {
   await assert.rejects(reader.readBook(page()), { code: 'changed' });
 });
 test('page whose source changes mid-read is rejected', async () => {
-  let times = 0;
   const reader = readerFor(args => {
     if (!args.url.includes('/pages/')) return listing([paragraph('x')]);
-    const result = page(); if (++times > 1) result.properties.Source.multi_select = [{ name: 'Paperback' }]; return result;
+    const result = page(); result.properties.Source.multi_select = [{ name: 'Paperback' }]; return result;
   });
   await assert.rejects(reader.readBook(page()), { code: 'changed' });
+});
+test('one concurrent update is reread before returning a complete new version', async () => {
+  const revised = page(PAGE, { last_edited_time: '2026-10-25T00:00:00Z' });
+  let reads = 0;
+  const reader = readerFor(args => args.url.includes('/pages/') ? revised : listing([paragraph(++reads === 1 ? 'old' : 'new')]));
+  const { book, rendered } = await reader.readBook(page());
+  assert.equal(book.edited, revised.last_edited_time);
+  assert.equal(rendered.markdown, 'new');
+  assert.equal(reads, 2);
 });
 test('Notion 429 observes Retry-After and then retries', async () => {
   let times = 0; const waits = [];

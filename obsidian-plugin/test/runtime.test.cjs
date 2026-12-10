@@ -11,11 +11,20 @@ const rt = text => [{ plain_text: text, text: { content: text } }];
 
 async function harness({ initialized = true, mobile = false, aliases = false, bookCount = 1, empty = false } = {}) {
   const data = new Map([[root + '/' + C.MARKER_NAME, C.markerText(SOURCE)], ['自己的笔记.md', '永久保留']]);
-  const notices = [], calls = [], handlers = [], timers = new Map(); let tid = 0, requestsPending = 0, maxConcurrent = 0;
+  const notices = [], calls = [], handlers = [], localReads = [], timers = new Map(); let tid = 0, requestsPending = 0, maxConcurrent = 0;
   const changed = new Map(); let failPage = null;
   let content = '测试划线'; let version = '2026-10-22T01:00:00Z';
   const document = { hidden: false };
-  class TFile { constructor(path) { this.path = path; this.name = path.split('/').pop(); } }
+  class TFile {
+    constructor(path) { this.path = path; }
+    get name() { return this.path.split('/').pop(); }
+    get stat() { return { mtime: 1, size: data.get(this.path)?.length ?? 0 }; }
+  }
+  const files = new Map(), events = new Map();
+  const localFile = p => {
+    if (!files.has(p)) files.set(p, new TFile(p));
+    return files.get(p);
+  };
   class TFolder { constructor(path) { this.path = path; this.name = path.split('/').pop(); } }
   class Plugin {
     async loadData() { return { sourceInput: SOURCE, sourceId: SOURCE, initialized }; }
@@ -66,13 +75,20 @@ async function harness({ initialized = true, mobile = false, aliases = false, bo
     loadLocalStorage: () => null, saveLocalStorage(key, value) { this.localSaved = JSON.parse(JSON.stringify(value)); }, secretStorage: { getSecret: () => 'synthetic-readonly-token' },
     workspace: { onLayoutReady(fn) { this.ready = fn; } },
     vault: {
-      getFiles: () => [...data.keys()].map(p => new TFile(p)),
-      getAbstractFileByPath: p => data.has(p) ? new TFile(p) : p === root ? new TFolder(p) : null,
-      read: async f => data.get(f.path),
-      create: async (p, text) => { if (data.has(p)) throw Error('exists'); data.set(p, text); return new TFile(p); },
-      process: async (f, fn) => data.set(f.path, fn(data.get(f.path))),
-      rename: async (f, to) => { if (data.has(to)) throw Error('exists'); data.set(to, data.get(f.path)); data.delete(f.path); f.path = to; },
-      createFolder: async () => {}, on: () => ({})
+      getFiles: () => [...data.keys()].map(localFile),
+      getAbstractFileByPath: p => data.has(p) ? localFile(p) : p === root ? new TFolder(p) : null,
+      read: async f => { localReads.push(f.path); return data.get(f.path); },
+      create: async (p, text) => {
+        if (data.has(p)) throw Error('exists');
+        data.set(p, text); const f = localFile(p); events.get('create')?.(f); return f;
+      },
+      process: async (f, fn) => { data.set(f.path, fn(data.get(f.path))); events.get('modify')?.(f); },
+      rename: async (f, to) => {
+        if (data.has(to)) throw Error('exists');
+        data.set(to, data.get(f.path)); data.delete(f.path); files.delete(f.path); files.set(to, f);
+        f.path = to; events.get('rename')?.(f);
+      },
+      createFolder: async () => {}, on: (name, fn) => { events.set(name, fn); return {}; }
     }
   };
   // Browser-like VM: no process, Buffer, fs, path, Electron or Node built-ins.
@@ -86,7 +102,7 @@ async function harness({ initialized = true, mobile = false, aliases = false, bo
   const core = fs.readFileSync(path.join(__dirname, '../src/core.js'), 'utf8');
   vm.runInContext(main.replace("const Core = require('./core');", `const Core=(()=>{const module={exports:{}};${core}\nreturn module.exports;})();`), context);
   const plugin = new module.exports(); plugin.app = app; await plugin.onload();
-  return { plugin, app, document, window, handlers, timers, notices, calls, data,
+  return { plugin, app, document, window, handlers, timers, notices, calls, data, localReads,
     change(text) { content = text; version = '2026-10-23T01:00:00Z'; },
     changeBook(n, text) { changed.set(n, { content: text, version: '2026-10-23T02:00:00Z' }); },
     fail(id) { failPage = id; }, maxConcurrent: () => maxConcurrent,
@@ -105,7 +121,7 @@ test('desktop plugin end-to-end imports and updates only its managed file', asyn
 test('mobile-like runtime loads and syncs without Node or Electron APIs', async () => {
   const h = await harness({ mobile: true }); await h.plugin.sync(true);
   assert.equal([...h.data.keys()].filter(k => k.includes('【自动摘录】')).length, 1);
-  assert.ok(h.calls.length >= 4);
+  assert.equal(h.calls.length, 3);
 });
 test('desktop and mobile automatically consolidate legacy titles without opening a source chooser', async () => {
   for (const mobile of [false, true]) {
@@ -208,7 +224,8 @@ for (const mobile of [false, true]) test(`legacy note migration uses cross-platf
 
 for (const mobile of [false, true]) test(`185 unchanged books need only two listing requests (mobile=${mobile})`, async () => {
   const h = await harness({ mobile, bookCount: 185 }); await h.plugin.sync(true);
-  assert.equal(h.calls.length, 557);
+  assert.equal(h.calls.length, 372);
+  assert.equal(h.localReads.filter(path => path.includes('【自动摘录】')).length, 185);
   h.calls.length = 0;
   // Simulate loading the persisted device cache after reopening the app.
   h.plugin.device = JSON.parse(JSON.stringify(h.app.localSaved));
@@ -216,7 +233,7 @@ for (const mobile of [false, true]) test(`185 unchanged books need only two list
   assert.equal(h.calls.length, 2); assert.ok(h.calls.every(c => c.url.endsWith('/query')));
   assert.match(h.plugin.report.summary, /未变 185 本；读取正文 0 本，2 次请求/);
   h.changeBook(3, '只更新这一本'); h.calls.length = 0; await h.plugin.sync(true);
-  assert.equal(h.calls.length, 5);
+  assert.equal(h.calls.length, 4);
   assert.match(h.data.get(root + '/【自动摘录】测试书3.md'), /只更新这一本/);
   assert.match(h.plugin.report.summary, /更新 1 本，未变 184 本/);
 });
@@ -224,12 +241,12 @@ test('empty books are cached and become notes when their source changes', async 
   const h = await harness({ bookCount: 185, empty: true }); await h.plugin.sync(true);
   h.calls.length = 0; await h.plugin.sync(true); assert.equal(h.calls.length, 2);
   h.changeBook(2, '新划线'); h.calls.length = 0; await h.plugin.sync(true);
-  assert.equal(h.calls.length, 5); assert.match(h.data.get(root + '/【自动摘录】测试书2.md'), /新划线/);
+  assert.equal(h.calls.length, 4); assert.match(h.data.get(root + '/【自动摘录】测试书2.md'), /新划线/);
 });
 test('cached local deletion is restored and manual edits are never hidden by cache', async () => {
   const h = await harness(); await h.plugin.sync(true);
   const path = root + '/【自动摘录】测试书.md'; h.data.delete(path);
-  h.calls.length = 0; await h.plugin.sync(true); assert.equal(h.calls.length, 4); assert.ok(h.data.has(path));
+  h.calls.length = 0; await h.plugin.sync(true); assert.equal(h.calls.length, 3); assert.ok(h.data.has(path));
   h.data.set(path, h.data.get(path) + '我的手写');
   await h.plugin.sync(true); assert.match(h.plugin.report.details.join(''), /已被修改/);
   assert.match(h.data.get(path), /我的手写/);
@@ -238,12 +255,12 @@ test('failed source read is retried instead of being cached as success', async (
   const h = await harness(); h.fail(PAGE); await h.plugin.sync(true);
   assert.match(h.plugin.report.summary, /跳过 1 本/);
   h.fail(null); h.calls.length = 0; await h.plugin.sync(true);
-  assert.equal(h.calls.length, 4); assert.match(h.plugin.report.summary, /新增 1 本/);
+  assert.equal(h.calls.length, 3); assert.match(h.plugin.report.summary, /新增 1 本/);
 });
 test('full verification bypasses cache and cache contains no credentials or excerpts', async () => {
   const h = await harness(); await h.plugin.sync(true);
   const saved = JSON.stringify(h.app.localSaved);
   assert.doesNotMatch(saved, /synthetic-readonly-token|测试划线/);
-  h.calls.length = 0; await h.plugin.sync(true, h.document, true); assert.equal(h.calls.length, 4);
+  h.calls.length = 0; await h.plugin.sync(true, h.document, true); assert.equal(h.calls.length, 3);
   assert.ok(h.plugin.commands.some(c => c.id === 'verify-all'));
 });

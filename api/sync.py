@@ -17,10 +17,10 @@ src_path = str(Path(__file__).parent.parent / "src")
 if src_path not in sys.path:
     sys.path.insert(0, src_path)
 
-from notion_client import Client
+from notion_transport import SyncNotionClient
 from weread_api import WeReadAPI
 from weread_notion_sync import get_db_properties
-from weread_notion_sync_api import sync_books_from_api
+from weread_notion_sync_api import ensure_sync_properties, sync_books_from_api
 
 
 def _get_fresh_cookies() -> str:
@@ -47,7 +47,6 @@ def _get_fresh_cookies() -> str:
 def _run_sync(query_params: dict) -> tuple[int, dict]:
     NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
     NOTION_DATABASE_ID = os.environ.get("NOTION_DATABASE_ID")
-    WEREAD_COOKIES = "" if os.environ.get("WEREAD_API_KEY") else _get_fresh_cookies()
 
     expected_key = os.environ.get("SYNC_API_KEY", "")
     api_key = query_params.get("key", [None])[0]
@@ -57,6 +56,7 @@ def _run_sync(query_params: dict) -> tuple[int, dict]:
     if not NOTION_TOKEN or not NOTION_DATABASE_ID:
         return 500, {"error": "Missing NOTION_TOKEN or NOTION_DATABASE_ID"}
 
+    WEREAD_COOKIES = "" if os.environ.get("WEREAD_API_KEY") else _get_fresh_cookies()
     if not WEREAD_COOKIES and not os.environ.get("WEREAD_API_KEY"):
         return 500, {"error": "Missing WEREAD_API_KEY or WEREAD_COOKIES"}
 
@@ -83,8 +83,10 @@ def _run_sync(query_params: dict) -> tuple[int, dict]:
             if api.renew_cookies_silent():
                 WEREAD_COOKIES = api.get_cookie_string()
 
-        notion = Client(auth=NOTION_TOKEN)
+        notion = SyncNotionClient(auth=NOTION_TOKEN)
         db_props = get_db_properties(notion, NOTION_DATABASE_ID)
+        if os.environ.get("WEREAD_API_KEY"):
+            db_props = ensure_sync_properties(notion, NOTION_DATABASE_ID, db_props)
         sync_books_from_api(
             notion, NOTION_DATABASE_ID, db_props, WEREAD_COOKIES,
             limit=limit, test_book_title=test_book_title,

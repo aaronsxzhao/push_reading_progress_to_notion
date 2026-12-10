@@ -3,7 +3,7 @@
 
 """
 Serverless function for Vercel — serves pre-computed heatmap data from
-a GitHub Gist (computed and pushed hourly by the local Mac).
+a GitHub Gist refreshed by GitHub Actions.
 
 Returns JSON: {
   "days": {"2026-01-15": 3600, ...},   // date -> seconds
@@ -33,12 +33,14 @@ def _fetch_heatmap_from_gist() -> dict | None:
             headers={"Authorization": f"token {gh_token}",
                      "Accept": "application/vnd.github.v3+json"},
         )
-        with urlopen(req, timeout=10) as resp:
+        with urlopen(req, timeout=6) as resp:
             gist = json.loads(resp.read())
             content = gist["files"].get("heatmap_data.json", {}).get("content")
             if content:
-                return json.loads(content)
-    except Exception:
+                data = json.loads(content)
+                if isinstance(data, dict) and isinstance(data.get("days"), dict):
+                    return data
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
         pass
     return None
 
@@ -49,15 +51,17 @@ class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         data = _fetch_heatmap_from_gist()
         if not data:
-            self.send_response(500)
+            self.send_response(503)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(json.dumps({
-                "error": "Heatmap data not available. Waiting for local sync."
+                "error": "Reading heatmap temporarily unavailable."
             }).encode())
             return
 
-        body = json.dumps(data, ensure_ascii=False)
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")

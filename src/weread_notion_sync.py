@@ -34,6 +34,7 @@ from datetime import datetime
 from typing import Optional, Dict, Any, Tuple, List
 
 import yaml
+from weread_identity import book_id_string, public_cover_book_id
 from notion_client import Client
 from dateutil import parser as dtparser
 from watchdog.observers import Observer
@@ -390,12 +391,14 @@ def build_props(db_props: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, A
 
     return props
 
-def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
+def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], fields: Dict[str, Any], *, existing_page=None) -> Dict[str, Any]:
     """Update reading fields, preferring explicit official dates over local history."""
     # Read before constructing any update; failure must never downgrade a book.
     if fields.get("source") == SOURCE_WEREAD or PROP_STATUS in db_props or PROP_DATE_FINISHED in db_props:
-        existing_page = notion.pages.retrieve(page_id=page_id)
-        if fields.get("source") == SOURCE_WEREAD and not is_weread_page(existing_page):
+        if existing_page is None:
+            existing_page = notion.pages.retrieve(page_id=page_id)
+        if fields.get("source") == SOURCE_WEREAD and (
+                not is_weread_page(existing_page) or existing_page.get("archived") or existing_page.get("in_trash")):
             raise ValueError(f"Refusing WeRead update to page {page_id}: Source is not exclusively WeRead")
         if fields.get("source") == SOURCE_WEREAD and fields.get("book_id"):
             known_id = weread_cover_book_id(existing_page)
@@ -483,7 +486,7 @@ def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], f
     # Explicit official dates win; estimates retain the earliest observed date.
     if fields.get("started_at") and prop_exists(db_props, PROP_STARTED_AT):
         # A failed read must stop the update, not overwrite an unknown existing date.
-        if "existing_page" not in locals():
+        if existing_page is None:
             existing_page = notion.pages.retrieve(page_id=page_id)
         date_prop = existing_page.get("properties", {}).get(PROP_STARTED_AT, {}).get("date")
         from dateutil import parser as dtparser
@@ -511,7 +514,7 @@ def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], f
     # Fill in cover if missing
     if fields.get("cover_image") and prop_exists(db_props, PROP_COVER_IMAGE):
         try:
-            existing_page = notion.pages.retrieve(page_id=page_id) if "existing_page" not in dir() else existing_page
+            existing_page = notion.pages.retrieve(page_id=page_id) if existing_page is None else existing_page
             existing_cover = existing_page.get("properties", {}).get(PROP_COVER_IMAGE, {})
             has_cover = bool(existing_cover.get("files"))
             if not has_cover:
@@ -527,7 +530,7 @@ def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], f
     for name, field in ((PROP_AUTHOR, "author"), (PROP_GENRE, "genre")):
         kind = db_props.get(name, {}).get("type")
         if fields.get(field) and kind in ("rich_text", "multi_select", "select"):
-            if "existing_page" not in locals():
+            if existing_page is None:
                 existing_page = notion.pages.retrieve(page_id=page_id)
             existing_value = existing_page.get("properties", {}).get(name, {}).get(kind)
             if not existing_value:
@@ -640,18 +643,11 @@ def weread_cover_book_id(page):
     explicit = "".join(item.get("plain_text", item.get("text", {}).get("content", ""))
                        for item in page.get("properties", {}).get("WeRead Book ID", {}).get("rich_text", []))
     if explicit:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", explicit):
+        if not book_id_string(explicit):
             raise ValueError("Invalid WeRead Book ID; refusing title-based fallback")
         return explicit
-    from urllib.parse import urlparse
     cover = page.get("cover") or {}
-    parsed = urlparse(cover.get("external", {}).get("url", ""))
-    match = None
-    if parsed.scheme == "https" and parsed.hostname == "cdn.weread.qq.com":
-        match = re.search(r"/yuewen_(\d+)/", parsed.path, re.IGNORECASE)
-    elif parsed.scheme == "https" and parsed.hostname == "wfqqreader-1252317822.image.myqcloud.com":
-        match = re.fullmatch(r"/cover/\d+/(\d+)/t\d+_\1\.jpg", parsed.path)
-    return match.group(1) if match else None
+    return public_cover_book_id(cover.get("external", {}).get("url")) or None
 
 
 def find_weread_page(notion, database_id, db_props, fields, matching_pages):
@@ -685,14 +681,21 @@ def find_weread_page(notion, database_id, db_props, fields, matching_pages):
     response = notion.databases.query(database_id=database_id, filter={"and": filters}, page_size=100)
     if response.get("has_more"):
         raise ValueError("Ambiguous WeRead title match: too many results")
+    exact, legacy = [], []
     for page in response.get("results", []):
-        if not is_weread_page(page):
+        if not is_weread_page(page) or page.get("archived") or page.get("in_trash"):
             continue
         known_id = weread_cover_book_id(page)
-        if known_id and fields.get("book_id") and known_id != str(fields["book_id"]):
-            continue
-        return page, []
-    return None, []
+        if known_id:
+            if known_id == book_id:
+                exact.append(page)
+        else:
+            legacy.append(page)
+    if exact:
+        return min(exact, key=lambda page: (page.get("created_time", ""), page["id"])), exact
+    if len(legacy) > 1:
+        raise ValueError("Multiple unlinked WeRead pages match title/author; refusing to guess the edition")
+    return (legacy[0] if legacy else None), []
 
 
 def index_weread_pages(notion, database_id, db_props):
@@ -852,21 +855,31 @@ def upsert_page(notion: Client, database_id: str, db_props: Dict[str, Any], fiel
         # Duplicate found - only update: status, last_read_at, date_finished, current_page
         print(f"[INFO] Existing book found (title: '{title}', author: '{author}') - updating its reading fields and verified identity")
         
-        # Build update props (only the fields we want to update)
-        update_props = build_update_props(notion, existing["id"], db_props, fields)
+        # Build and compare against the same fresh snapshot. Two reads could
+        # mix completion dates or source identity from different revisions.
         if fields.get("source") == SOURCE_WEREAD:
-            update_props.update(weread_identity_props(db_props, fields))
             fresh = notion.pages.retrieve(page_id=existing["id"])
-            known_id = weread_cover_book_id(fresh)
-            if not is_weread_page(fresh) or (known_id and fields.get("book_id") and known_id != str(fields["book_id"])):
-                raise ValueError("WeRead identity/source changed before write; refusing update")
+            old_id = weread_cover_book_id(existing)
+            fresh_id = weread_cover_book_id(fresh)
+            if old_id and old_id != fresh_id:
+                raise ValueError("WeRead Book ID changed before write; refusing update")
+            if not fresh_id:
+                identity_props = (get_title_property_name(db_props), PROP_AUTHOR)
+                if any(existing.get("properties", {}).get(name) != fresh.get("properties", {}).get(name)
+                       for name in identity_props):
+                    raise ValueError("Unlinked WeRead page changed before write; refusing update")
+            update_props = build_update_props(notion, existing["id"], db_props, fields, existing_page=fresh)
+            update_props.update(weread_identity_props(db_props, fields))
             update_props = changed_properties(fresh.get("properties", {}), update_props)
+        else:
+            fresh = existing
+            update_props = build_update_props(notion, existing["id"], db_props, fields)
 
         # Set page cover/icon if missing
         update_kwargs: Dict[str, Any] = {}
         if update_props:
             update_kwargs["properties"] = update_props
-        if page_cover and not existing.get("cover"):
+        if page_cover and not fresh.get("cover"):
             update_kwargs["cover"] = page_cover
             update_kwargs["icon"] = page_icon
 

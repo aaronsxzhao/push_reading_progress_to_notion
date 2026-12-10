@@ -25,3 +25,4 @@ launchd.local.plist
 .vercel
 .browser_state/
 .cache/weread-chapters/
+.cache/weread-metadata/

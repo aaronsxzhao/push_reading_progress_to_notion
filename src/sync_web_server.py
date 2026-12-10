@@ -27,11 +27,11 @@ except ImportError:
     from flask import Flask, request, jsonify, Response
     from flask_cors import CORS
 
-from notion_client import Client
+from notion_transport import SyncNotionClient
 from config import env
 from weread_api import WeReadAPI
 from weread_notion_sync import get_db_properties
-from weread_notion_sync_api import sync_books_from_api
+from weread_notion_sync_api import ensure_sync_properties, sync_books_from_api
 
 app = Flask(__name__)
 CORS(app)  # Allow cross-origin requests (for Notion embeds)
@@ -88,8 +88,10 @@ def run_sync_in_thread():
         if not config["weread_cookies"] and not env("WEREAD_API_KEY"):
             raise ValueError("Missing WEREAD_API_KEY or WEREAD_COOKIES")
         
-        notion = Client(auth=config["notion_token"])
+        notion = SyncNotionClient(auth=config["notion_token"])
         db_props = get_db_properties(notion, config["notion_database_id"])
+        if env("WEREAD_API_KEY"):
+            db_props = ensure_sync_properties(notion, config["notion_database_id"], db_props)
         
         limit = None
         if config["sync_limit"]:

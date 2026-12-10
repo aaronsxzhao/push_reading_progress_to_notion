@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from config import env, translate_genres
+from weread_identity import book_id_string, is_store_book, public_cover_book_id, verify_book_response
 
 GATEWAY = "https://i.weread.qq.com/api/agent/gateway"
 SKILL_VERSION = "1.0.6"
@@ -36,11 +37,16 @@ class WeReadGateway:
 
     @classmethod
     def _wait_for_slot(cls):
-        with cls._request_lock:
-            delay = cls._next_request - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            cls._next_request = time.monotonic() + max(cls._adaptive_interval, float(env("WEREAD_REQUEST_INTERVAL", "1.1")))
+        interval = float(env("WEREAD_REQUEST_INTERVAL", "1.1"))
+        while True:
+            with cls._request_lock:
+                now = time.monotonic()
+                delay = cls._next_request - now
+                if delay <= 0:
+                    cls._next_request = now + max(cls._adaptive_interval, interval)
+                    return
+            # A rate-limit response can extend the wait while a worker sleeps.
+            time.sleep(delay)
 
     @classmethod
     def _cool_down(cls, seconds):
@@ -66,24 +72,40 @@ class WeReadGateway:
         self.session = requests.Session()
         self.session.headers.update({"Authorization": f"Bearer {api_key}"})
         self.request_count = 0
+        self.skipped_note_requests = 0
+        self.metadata_cache_hits = 0
+        self._upgrade_reported = False
 
     def call(self, api_name, **params):
         payload = {**params, "api_name": api_name, "skill_version": SKILL_VERSION}
         for attempt in range(4):
             self._wait_for_slot()
             self.request_count += 1
-            response = self.session.post(GATEWAY, json=payload, timeout=30)
+            try:
+                response = self.session.post(GATEWAY, json=payload, timeout=30)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == 3:
+                    raise RuntimeError(f"WeRead {api_name}: connection failed after four attempts") from None
+                time.sleep(2 ** attempt)
+                continue
             try:
                 data = response.json()
             except ValueError:
                 data = None
-            if isinstance(data, dict) and "upgrade_info" in data:
-                raise RuntimeError(
-                    f"WeRead Skills upgrade required (client {SKILL_VERSION}); "
-                    "review https://github.com/Tencent/WeChatReading/tree/main/skills "
-                    "and update the official contract before syncing"
-                )
             codes = [data.get(k) for k in ("errcode", "errCode")] if isinstance(data, dict) else []
+            if isinstance(data, dict) and "upgrade_info" in data:
+                # The official contract treats an upgrade hint as advisory when
+                # the same successful response still contains business data.
+                if not (200 <= response.status_code < 300 and
+                        all(code in (None, 0, "0") for code in codes) and
+                        data.keys() - {"upgrade_info", "errcode", "errCode", "errmsg", "message"}):
+                    raise RuntimeError(
+                        f"WeRead Skills upgrade required (client {SKILL_VERSION}); "
+                        "review https://github.com/Tencent/WeChatReading/tree/main/skills"
+                    )
+                if not self._upgrade_reported:
+                    print(f"[API] WeRead requests a Skills upgrade from {SKILL_VERSION}; using the valid response")
+                    self._upgrade_reported = True
             limited = response.status_code == 429 or any(code in (-2014, "-2014") for code in codes)
             # Statistics can also return HTTP 499 without a business error code.
             transient_stats = (api_name == "/readdata/detail" and response.status_code == 499
@@ -101,6 +123,8 @@ class WeReadGateway:
                                 delay = max(delay, parsedate_to_datetime(retry_after).timestamp() - time.time())
                             except (ValueError, TypeError, OverflowError):
                                 pass
+                    if not math.isfinite(delay) or delay > 900:
+                        raise WeReadRateLimitError("WeRead requested a longer cooldown; defer to a later run")
                     reason = "rate limited" if limited else "temporarily unavailable"
                     print(f"[API] {api_name} {reason} (HTTP {response.status_code}); "
                           f"waiting {delay:g} seconds and slowing subsequent requests")
@@ -136,9 +160,11 @@ class WeReadGateway:
 
     def get_read_info(self, book_id):
         data = self.call("/book/getprogress", bookId=book_id)
+        verify_book_response(book_id, data, "/book/getprogress")
         progress = data.get("book")
         if not isinstance(progress, dict) or "progress" not in progress:
             raise RuntimeError(f"WeRead {book_id}: missing reading progress")
+        verify_book_response(book_id, progress, "/book/getprogress")
         value = progress["progress"]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
             raise RuntimeError(f"WeRead {book_id}: invalid reading progress")
@@ -147,48 +173,63 @@ class WeReadGateway:
     def get_notebooks(self):
         books, seen_ids, seen_cursors = [], set(), set()
         params = {"count": 100}
+        totals = set()
+        consistent = True
+        self.notebook_counts_verified = False
         while True:
             data = self.call("/user/notebooks", **params)
             page = data.get("books")
             if not isinstance(page, list):
                 raise RuntimeError("WeRead: missing notebooks array")
+            total = data.get("totalBookCount")
+            if type(total) is int and total >= 0:
+                totals.add(total)
             for item in page:
-                book_id = str(item.get("bookId", ""))
+                book_id = book_id_string(item.get("bookId")) if isinstance(item, dict) else ""
                 if not book_id:
                     raise RuntimeError("WeRead: notebook missing book ID")
-                if book_id not in seen_ids:
-                    books.append(item)
-                    seen_ids.add(book_id)
-            if data.get("hasMore") not in (1, True, "1"):
+                if book_id in seen_ids:
+                    consistent = False
+                    continue
+                books.append(item)
+                seen_ids.add(book_id)
+            more = data.get("hasMore")
+            if more not in (1, True, "1"):
+                self.notebook_counts_verified = consistent and totals == {len(books)} and more in (None, 0, False, "0")
                 return books
             cursor = page[-1].get("sort") if page else None
-            if cursor is None or cursor in seen_cursors:
+            if cursor is None or str(cursor) in seen_cursors or len(seen_cursors) >= 1000:
                 raise RuntimeError("WeRead: notebook pagination did not advance")
-            seen_cursors.add(cursor)
+            seen_cursors.add(str(cursor))
             params["lastSort"] = cursor
 
     def get_sync_books(self):
         data, shelf, progress = self.get_shelf()
         books = list(shelf)
-        ids = {str(item.get("book", item.get("bookInfo", item)).get("bookId")) for item in books}
+        ids = {book_id_string(item.get("book", item.get("bookInfo", item)).get("bookId")) for item in books}
         notebooks = {str(item["bookId"]): item for item in self.get_notebooks()}
         for book_id, item in notebooks.items():
+            supplied_book = item.get("book") or {}
+            verify_book_response(book_id, supplied_book, "/user/notebooks")
             if book_id not in ids:
-                books.append({"book": {**item.get("book", {}), "bookId": book_id}})
+                books.append({"book": {**supplied_book, "bookId": book_id}})
                 ids.add(book_id)
         print(f"[API] Including {len(books) - len(shelf)} books with notes outside the shelf")
-        return {**data, "notebooks_by_book_id": notebooks}, books, progress
+        return {**data, "notebooks_by_book_id": notebooks,
+                "notebook_counts_verified": self.notebook_counts_verified}, books, progress
 
     def get_reviews(self, book_id):
-        items, seen_cursors, seen_ids = [], {0}, set()
+        items, seen_cursors, seen_ids = [], {"0"}, set()
         cursor = 0
         while True:
             data = self.call("/review/list/mine", bookid=book_id, synckey=cursor, count=100)
+            verify_book_response(book_id, data, "/review/list/mine")
             if not isinstance(data.get("reviews"), list):
                 raise RuntimeError("WeRead: missing personal reviews array")
             for item in data["reviews"]:
                 review = item.get("review", {})
-                review_id = review.get("reviewId")
+                verify_book_response(book_id, review, "/review/list/mine")
+                review_id = str(review.get("reviewId") or "")
                 if not review_id:
                     raise RuntimeError("WeRead: personal review missing ID")
                 if review_id not in seen_ids:
@@ -197,9 +238,9 @@ class WeReadGateway:
             if data.get("hasMore") not in (1, True, "1"):
                 return items
             cursor = data.get("synckey")
-            if cursor is None or cursor in seen_cursors:
+            if cursor is None or str(cursor) in seen_cursors or len(seen_cursors) >= 1000:
                 raise RuntimeError("WeRead: personal review pagination did not advance")
-            seen_cursors.add(cursor)
+            seen_cursors.add(str(cursor))
 
     @staticmethod
     def timestamp(value):
@@ -210,15 +251,36 @@ class WeReadGateway:
         except (ValueError, OverflowError, OSError):
             return None
 
-    def get_notes(self, book_id):
-        highlights = self.call("/book/bookmarklist", bookId=book_id)
+    def get_notes(self, book_id, overview=None):
+        def empty(field):
+            value = (overview or {}).get(field)
+            return type(value) is int and value == 0
+
+        if empty("noteCount"):
+            self.skipped_note_requests += 1
+            highlights = {"updated": []}
+        else:
+            highlights = self.call("/book/bookmarklist", bookId=book_id)
+            verify_book_response(book_id, highlights, "/book/bookmarklist")
+            verify_book_response(book_id, highlights.get("book") or {}, "/book/bookmarklist")
         if not isinstance(highlights.get("updated"), list):
             raise RuntimeError(f"WeRead {book_id}: missing highlights array")
-        reviews = self.get_reviews(book_id)
+        if empty("reviewCount"):
+            self.skipped_note_requests += 1
+            reviews = []
+        else:
+            reviews = self.get_reviews(book_id)
         chapters = {c["chapterUid"]: c for c in highlights.get("chapters", [])}
-        # The personal review contract does not promise the old numeric type field.
-        # Preserve every personal thought, with its abstract and chapter if present.
-        bookmarks = list(highlights["updated"])
+        # Same source ID may repeat. Equal text with different IDs remains separate.
+        bookmarks, seen = [], set()
+        for bookmark in highlights["updated"]:
+            verify_book_response(book_id, bookmark, "/book/bookmarklist")
+            bookmark_id = str(bookmark.get("bookmarkId") or "")
+            if bookmark_id and bookmark_id in seen:
+                continue
+            bookmarks.append(bookmark)
+            if bookmark_id:
+                seen.add(bookmark_id)
         summaries = []
         for review in reviews:
             if review.get("chapterUid") is not None or review.get("abstract"):
@@ -228,12 +290,40 @@ class WeReadGateway:
         return {"bookmarks": bookmarks, "summary_reviews": summaries,
                 "page_notes": [], "chapter_notes": [], "chapter_info": chapters}
 
-    def get_single_book_data(self, book_id, book_item=None):
+    def get_book_info(self, book_id, book_item, use_cache):
+        shelf = (book_item or {}).get("book", {})
+        revision = hashlib.sha256(json.dumps(
+            [shelf.get(key) for key in ("title", "author", "updateTime", "cover")],
+            separators=(",", ":"), sort_keys=True,
+        ).encode()).hexdigest()
+        cache = self.metadata_path(book_id, "book") if use_cache and shelf.get("title") else None
+        if cache:
+            try:
+                saved = json.loads(cache.read_text())
+                info = saved["data"]
+                if (0 <= time.time() - saved["cached_at"] < 30 * 86400 and saved["revision"] == revision
+                        and info.get("title") == shelf["title"] and public_cover_book_id(info.get("cover")) == book_id):
+                    self.metadata_cache_hits += 1
+                    return info
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
         info = self.call("/book/info", bookId=book_id)
-        if not info.get("title"):
+        verify_book_response(book_id, info, "/book/info")
+        if not isinstance(info.get("title"), str) or not info["title"].strip():
             raise RuntimeError(f"WeRead {book_id}: missing book title")
+        cover = info.get("cover") or ""
+        if (cache and info["title"] == shelf["title"] and public_cover_book_id(cover) == book_id
+                and "?" not in cover and "#" not in cover):
+            # Only the public catalog description, never positions, notes or imports.
+            self.save_metadata(cache, {"cached_at": time.time(), "revision": revision,
+                                       "data": {field: info[field] for field in
+                                                ("title", "author", "wordCount", "category", "cover") if field in info}})
+        return info
+
+    def get_single_book_data(self, book_id, book_item=None, *, overview=None, use_cache=False):
+        info = self.get_book_info(book_id, book_item, use_cache)
         progress = self.get_read_info(book_id)
-        notes = self.get_notes(book_id)
+        notes = self.get_notes(book_id, overview)
         percent = progress["progress"]  # 1 means 1%, never 100%.
         # Observed optional gateway field, absent from the abbreviated skill docs.
         # Zero means unavailable. User-approved fallback uses observed activity,
@@ -301,9 +391,34 @@ class WeReadGateway:
             "data_source": "weread_official_gateway",
         }
 
+    @staticmethod
+    def metadata_path(book_id, kind):
+        directory = env("WEREAD_CHAPTER_CACHE_DIR")
+        if not directory or not is_store_book(book_id):
+            return None
+        digest = hashlib.sha256(book_id.encode()).hexdigest()
+        return Path(directory) / f"{kind}-{digest}.json"
+
+    @staticmethod
+    def save_metadata(path, metadata):
+        temporary_path = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+                temporary_path = Path(file.name)
+                json.dump(metadata, file, separators=(",", ":"))
+            temporary_path.replace(path)
+        except OSError:
+            print("[API] Metadata cache unavailable; continuing with the fresh response")
+        finally:
+            if temporary_path:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def get_chapters(self, book_id, required_uid=None):
-        cache_dir = env("WEREAD_CHAPTER_CACHE_DIR", "")
-        path = (Path(cache_dir) / (hashlib.sha256(str(book_id).encode()).hexdigest() + ".json")) if cache_dir else None
+        path = self.metadata_path(book_id, "chapters")
         if path:
             try:
                 cached = json.loads(path.read_text())
@@ -316,18 +431,13 @@ class WeReadGateway:
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         data = self.call("/book/chapterinfo", bookId=book_id)
+        verify_book_response(book_id, data, "/book/chapterinfo")
         chapters = data.get("chapters")
         if not isinstance(chapters, list) or not all(isinstance(c, dict) for c in chapters):
             raise RuntimeError(f"WeRead {book_id}: missing chapter list")
         if path and chapters:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
-                    public_chapters = [{key: c[key] for key in ("chapterUid", "chapterIdx", "title", "wordCount", "level") if key in c} for c in chapters]
-                    json.dump({"cached_at": time.time(), "chapters": public_chapters}, temporary)
-                Path(temporary.name).replace(path)
-            except OSError:
-                print("[API] Chapter cache unavailable; continuing with the fresh response")
+            public_chapters = [{key: c[key] for key in ("chapterUid", "chapterIdx", "title", "wordCount", "level") if key in c} for c in chapters]
+            self.save_metadata(path, {"cached_at": time.time(), "chapters": public_chapters})
         return chapters
 
     def get_current_chapter(self, book_id, progress, notes, status, full_chapters=None):

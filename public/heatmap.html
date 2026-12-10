@@ -56,6 +56,7 @@ svg text{fill:var(--text-muted);font-size:10px;font-family:inherit}
 .error{
   text-align:center;padding:40px 20px;color:#da3633;font-size:14px;
 }
+.refresh-status{margin-top:8px;color:var(--text-muted);font-size:11px}
 </style>
 </head>
 <body>
@@ -66,6 +67,7 @@ svg text{fill:var(--text-muted);font-size:10px;font-family:inherit}
     <div class="graph-wrapper"><div class="graph" id="graph"></div></div>
     <div class="stats" id="stats"></div>
     <div class="legend" id="legend"></div>
+    <div id="refresh-status" class="refresh-status" role="status" hidden></div>
   </div>
 </div>
 <div class="tooltip" id="tooltip"></div>
@@ -82,6 +84,8 @@ if(palette!=='green') document.body.classList.add(palette);
 const CELL=11, GAP=3, STEP=CELL+GAP;
 const DAY_LABELS=['','Mon','','Wed','','Fri',''];
 const MONTH_NAMES=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const WEEKDAY_NAMES=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const COLORS=['var(--cell-empty)','var(--cell-l1)','var(--cell-l2)','var(--cell-l3)','var(--cell-l4)'];
 const LEVELS=[0, 60, 900, 1800, 3600]; // 0, 1m, 15m, 30m, 60m
 
 function levelFor(secs){
@@ -101,37 +105,30 @@ function fmtTime(s){
 }
 
 function fmtDate(d){
-  const months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  const days=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  return days[d.getDay()]+', '+months[d.getMonth()]+' '+d.getDate()+', '+d.getFullYear();
-}
-
-function dateKey(d){
-  const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'),
-        dd=String(d.getDate()).padStart(2,'0');
-  return y+'-'+m+'-'+dd;
+  return WEEKDAY_NAMES[d.getUTCDay()]+', '+MONTH_NAMES[d.getUTCMonth()]+' '+d.getUTCDate()+', '+d.getUTCFullYear();
 }
 
 function render(data){
-  const days=data.days||{};
-  const today=new Date();
-  today.setHours(0,0,0,0);
+  const days=data.days;
+  // The official reading statistics use calendar dates in China Standard Time.
+  const today=new Date(Date.now()+8*60*60*1000);
+  today.setUTCHours(0,0,0,0);
 
   // Build 53 weeks ending at today's week
   const endDay=new Date(today);
   const startDay=new Date(today);
-  startDay.setDate(startDay.getDate()-startDay.getDay()-52*7);
+  startDay.setUTCDate(startDay.getUTCDate()-startDay.getUTCDay()-52*7);
 
   const weeks=[];
   let cur=new Date(startDay);
   let week=[];
   while(cur<=endDay){
     week.push(new Date(cur));
-    if(cur.getDay()===6){
+    if(cur.getUTCDay()===6){
       weeks.push(week);
       week=[];
     }
-    cur.setDate(cur.getDate()+1);
+    cur.setUTCDate(cur.getUTCDate()+1);
   }
   if(week.length) weeks.push(week);
 
@@ -161,25 +158,25 @@ function render(data){
   let lastMonth=-1;
   weeks.forEach(function(wk,wi){
     const d=wk[0];
-    if(d.getMonth()!==lastMonth){
-      lastMonth=d.getMonth();
+    if(d.getUTCMonth()!==lastMonth){
+      lastMonth=d.getUTCMonth();
       const t=document.createElementNS(ns,'text');
       t.setAttribute('x',LEFT+wi*STEP);
       t.setAttribute('y',TOP-5);
-      t.textContent=MONTH_NAMES[d.getMonth()];
+      t.textContent=MONTH_NAMES[lastMonth];
       svg.appendChild(t);
     }
   });
 
   // Cells
   const tooltip=document.getElementById('tooltip');
+  const cellDetails=new WeakMap();
   weeks.forEach(function(wk,wi){
     wk.forEach(function(d){
-      const dow=d.getDay();
-      const key=dateKey(d);
-      const secs=days[key]||0;
+      const dow=d.getUTCDay();
+      const key=d.toISOString().slice(0,10);
+      const secs=Number.isFinite(days[key]) ? days[key] : 0;
       const lvl=levelFor(secs);
-      const colors=['var(--cell-empty)','var(--cell-l1)','var(--cell-l2)','var(--cell-l3)','var(--cell-l4)'];
 
       const r=document.createElementNS(ns,'rect');
       r.setAttribute('x',LEFT+wi*STEP);
@@ -188,76 +185,134 @@ function render(data){
       r.setAttribute('height',CELL);
       r.setAttribute('rx',2);
       r.setAttribute('ry',2);
-      r.style.fill=colors[lvl];
+      r.style.fill=COLORS[lvl];
       r.style.cursor='pointer';
-
-      r.addEventListener('mouseenter',function(e){
-        tooltip.textContent=fmtTime(secs)+' on '+fmtDate(d);
-        tooltip.classList.add('show');
-      });
-      r.addEventListener('mousemove',function(e){
-        tooltip.style.left=(e.clientX+12)+'px';
-        tooltip.style.top=(e.clientY-30)+'px';
-      });
-      r.addEventListener('mouseleave',function(){
-        tooltip.classList.remove('show');
-      });
-
+      cellDetails.set(r,{secs,d});
       svg.appendChild(r);
     });
   });
 
-  document.getElementById('graph').appendChild(svg);
+  let activeCell;
+  svg.addEventListener('pointermove',function(e){
+    const detail=cellDetails.get(e.target);
+    if(!detail){
+      activeCell=null;
+      tooltip.classList.remove('show');
+      return;
+    }
+    if(activeCell!==e.target){
+      activeCell=e.target;
+      tooltip.textContent=fmtTime(detail.secs)+' on '+fmtDate(detail.d);
+      tooltip.classList.add('show');
+    }
+    tooltip.style.left=(e.clientX+12)+'px';
+    tooltip.style.top=(e.clientY-30)+'px';
+  });
+  svg.addEventListener('pointerleave',function(){
+    activeCell=null;
+    tooltip.classList.remove('show');
+  });
+  tooltip.classList.remove('show');
+  document.getElementById('graph').replaceChildren(svg);
 
   // Stats
   const statsEl=document.getElementById('stats');
   const statItems=[
-    {label:'Days read',val:data.totalDays},
-    {label:'Current streak',val:data.currentStreak+' days'},
-    {label:'Longest streak',val:data.longestStreak+' days'},
-    {label:'Books tracked',val:data.booksWithTime},
+    ['Days read',data.totalDays,''],
+    ['Current streak',data.currentStreak,' days'],
+    ['Longest streak',data.longestStreak,' days'],
+    ['Books tracked',data.booksWithTime,''],
   ];
-  statsEl.innerHTML=statItems.filter(function(s){
-    return s.val!==null && s.val!==undefined;
-  }).map(function(s){
-    return '<div class="stat"><span class="val">'+s.val+'</span> '+s.label+'</div>';
-  }).join('');
+  statsEl.replaceChildren();
+  for(const [label,value,suffix] of statItems){
+    if(!Number.isFinite(value) || value<0) continue;
+    const stat=document.createElement('div');
+    stat.className='stat';
+    const number=document.createElement('span');
+    number.className='val';
+    number.textContent=value+suffix;
+    stat.append(number,' '+label);
+    statsEl.appendChild(stat);
+  }
 
   // Legend
   const legendEl=document.getElementById('legend');
-  const labels=['Less','','','','More'];
-  legendEl.innerHTML='<span>Less</span>';
-  for(let i=0;i<5;i++){
-    const colors=['var(--cell-empty)','var(--cell-l1)','var(--cell-l2)','var(--cell-l3)','var(--cell-l4)'];
-    legendEl.innerHTML+='<div class="legend-cell" style="background:'+colors[i]+'" title="'+
-      ['No reading','< 15m','15–30m','30–60m','60m+'][i]+'"></div>';
+  if(!legendEl.childElementCount){
+    const less=document.createElement('span');
+    less.textContent='Less';
+    legendEl.appendChild(less);
+    const ranges=['No reading','< 15m','15–30m','30–60m','60m+'];
+    for(let i=0;i<COLORS.length;i++){
+      const cell=document.createElement('div');
+      cell.className='legend-cell';
+      cell.style.background=COLORS[i];
+      cell.title=ranges[i];
+      legendEl.appendChild(cell);
+    }
+    const more=document.createElement('span');
+    more.textContent='More';
+    legendEl.appendChild(more);
   }
-  legendEl.innerHTML+='<span>More</span>';
 }
 
 // Build absolute API URL so the fetch works inside Notion's sandboxed iframe
-var baseUrl=params.get('base')||location.origin||'https://pushreadingprogresstonotion.vercel.app';
-// Bust Vercel's edge cache by including the current 5-minute bucket as a query param
-var bucket=Math.floor(Date.now()/300000);
-var apiUrl=params.get('api')||(baseUrl+'/api/heatmap_data?_t='+bucket);
+const baseUrl=params.get('base')||location.origin||'https://pushreadingprogresstonotion.vercel.app';
+const customUrl=params.get('api');
+const endpoint=customUrl||baseUrl+'/api/heatmap_data';
+const bucket=Math.floor(Date.now()/300000);
+const apiUrl=customUrl||endpoint+'?_t='+bucket;
+const snapshotKey='weread.heatmap.snapshot.v1:'+endpoint;
+const loading=document.getElementById('loading');
+const content=document.getElementById('content');
+const status=document.getElementById('refresh-status');
 
-fetch(apiUrl,{mode:'cors',cache:'no-cache'})
+function validSnapshot(data){
+  return data && !data.error && data.days && typeof data.days==='object' && !Array.isArray(data.days);
+}
+
+let snapshot=null;
+function display(data){
+  render(data);
+  snapshot=data;
+  loading.style.display='none';
+  content.style.display='block';
+}
+
+try{
+  const cached=JSON.parse(sessionStorage.getItem(snapshotKey));
+  if(validSnapshot(cached)) display(cached);
+}catch{} // Storage can be unavailable in an embedded or private browsing context.
+
+const controller=new AbortController();
+const timeout=setTimeout(()=>controller.abort(),8000);
+
+fetch(apiUrl,{mode:'cors',signal:controller.signal})
   .then(function(r){
     if(!r.ok) throw new Error('HTTP '+r.status);
     return r.json();
   })
   .then(function(data){
-    if(data.error) throw new Error(data.error);
-    document.getElementById('loading').style.display='none';
-    document.getElementById('content').style.display='block';
-    render(data);
+    if(!validSnapshot(data)) throw new Error('Invalid reading data');
+    const previous=Date.parse(snapshot?.updatedAt);
+    const received=Date.parse(data.updatedAt);
+    if(Number.isFinite(previous) && !(received>=previous)) throw new Error('Older reading data');
+    if(!snapshot || !Number.isFinite(received) || received!==previous) display(data);
+    try{sessionStorage.setItem(snapshotKey,JSON.stringify(data));}catch{}
   })
   .catch(function(err){
-    document.getElementById('loading').style.display='none';
-    var el=document.getElementById('error');
+    if(snapshot){
+      const updated=Date.parse(snapshot.updatedAt);
+      const time=Number.isFinite(updated) ? new Date(updated).toLocaleString('en-US',{timeZone:'Asia/Shanghai'}) : '';
+      status.textContent=time ? 'Showing data from '+time+' (China time). Refresh unavailable.' : 'Showing saved reading data. Refresh unavailable.';
+      status.hidden=false;
+      return;
+    }
+    loading.style.display='none';
+    const el=document.getElementById('error');
     el.style.display='block';
-    el.textContent='Failed to load data: '+err.message;
-  });
+    el.textContent=err.name==='AbortError' ? 'Reading data request timed out.' : 'Failed to load reading data.';
+  })
+  .finally(()=>clearTimeout(timeout));
 
 })();
 </script>

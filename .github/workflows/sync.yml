@@ -39,7 +39,7 @@ jobs:
       WEREAD_AUTO_REFRESH_COOKIES: 0
       WEREAD_MAX_WORKERS: 2
       WEREAD_REQUEST_INTERVAL: '3'
-      WEREAD_CHAPTER_CACHE_DIR: .cache/weread-chapters
+      WEREAD_CHAPTER_CACHE_DIR: .cache/weread-metadata
       TZ: Asia/Shanghai
     
     steps:
@@ -51,16 +51,17 @@ jobs:
       with:
         python-version: '3.11'
         cache: 'pip'
+        cache-dependency-path: requirements-sync.txt
     
     - name: Install dependencies
-      run: pip install -r requirements.txt
+      run: python -m pip install --timeout 30 --retries 3 -r requirements-sync.txt
 
     - name: Restore chapter metadata cache
       uses: actions/cache/restore@v4
       with:
-        path: .cache/weread-chapters
-        key: weread-chapters-v1-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: weread-chapters-v1-
+        path: .cache/weread-metadata
+        key: weread-metadata-v2-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: weread-metadata-v2-
     
     - name: Fetch cookies from Gist (if configured)
       if: ${{ env.WEREAD_API_KEY == '' }}
@@ -123,8 +124,8 @@ jobs:
       if: ${{ always() && !cancelled() }}
       uses: actions/cache/save@v4
       with:
-        path: .cache/weread-chapters
-        key: weread-chapters-v1-${{ github.run_id }}-${{ github.run_attempt }}
+        path: .cache/weread-metadata
+        key: weread-metadata-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
   heatmap:
     if: ${{ inputs.heatmap_only }}

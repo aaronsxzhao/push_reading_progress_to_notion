@@ -39,6 +39,7 @@ class ExcerptsPlugin extends Plugin {
     this.device = this.app.loadLocalStorage(Core.PLUGIN_ID + '-device') || {};
     this.running = false; this.epoch = 0; this.disposed = false; this.lastStarted = 0;
     this.reportListeners = new Set();
+    this.fileRevisions = new WeakMap(); this.revisionClock = 0;
     this.report = { summary: '尚未同步', details: [] };
     this.addSettingTab(new ExcerptsSettings(this.app, this));
     this.addCommand({ id: 'sync-now', name: '立即同步 Notion 摘录', callback: () => this.sync(true) });
@@ -51,7 +52,12 @@ class ExcerptsPlugin extends Plugin {
       else this.schedule();
     });
     this.registerDomEvent(window, 'focus', () => this.schedule());
+    const changedFile = file => {
+      if (file instanceof TFile) this.fileRevisions.set(file, ++this.revisionClock);
+    };
+    for (const event of ['create', 'modify']) this.registerEvent(this.app.vault.on(event, changedFile));
     this.registerEvent(this.app.vault.on('rename', file => {
+      changedFile(file);
       // No sync on rename. Only invalidate an in-flight run so old paths cannot be reused.
       if (file instanceof TFolder || file.name === Core.MARKER_NAME) this.epoch++;
     }));
@@ -99,6 +105,11 @@ class ExcerptsPlugin extends Plugin {
     };
     return {
       files: () => vault.getFiles(),
+      revision: entry => {
+        const stat = entry.stat;
+        if (!stat || !Number.isFinite(stat.mtime) || !Number.isFinite(stat.size)) return null;
+        return `${stat.mtime}:${stat.size}:${this.fileRevisions.get(entry) || 0}`;
+      },
       exists: path => !!vault.getAbstractFileByPath(path),
       read: path => vault.read(file(path)),
       create: (path, data) => { check(); return vault.create(path, data); },
@@ -205,21 +216,26 @@ class ExcerptsPlugin extends Plugin {
       for (const [bookKey, items] of groups) {
         check(); number++;
         const item = items[0];
-        this.setReport(`正在核对 ${number}/${groups.size}：${item.book.title}`);
+        if (number === 1 || number % 16 === 0) this.setReport(`正在核对 ${number}/${groups.size}：${item.book.title}`);
         try {
           const stamp = await cache.stamp(items);
           const hit = !forceFull && await cache.hit(items, stamp, initialFiles, root);
           if (hit) { counts[hit]++; continue; }
-          delete cache.data.entries[bookKey];
-          this.saveDevice();
+          if (cache.data.entries[bookKey]) {
+            delete cache.data.entries[bookKey];
+            this.saveDevice();
+          }
+          this.setReport(`正在读取 ${number}/${groups.size}：${item.book.title}`);
           counts.fetched++;
-          const { book, rendered } = await reader.readGroup(items);
+          const { book, rendered, versions } = await reader.readGroup(items);
           check();
           // Fail closed if the page's source identity changed during the read.
           if (book.bookKey !== item.book.bookKey) throw new Core.SyncError('changed', '书籍标识正在变化，已跳过。');
           const outcome = await store.write(root, book, rendered);
           counts[outcome]++;
-          await cache.remember(items, stamp, await store.index(root), root, outcome);
+          if (items.every(item => item.book.edited === (versions?.get(item.book.pageId) ?? book.edited))) {
+            await cache.remember(items, stamp, await store.index(root), root, outcome);
+          }
           this.saveDevice();
         } catch (error) {
           if (['cancelled', 'folder_changed', 'auth', 'network', 'retry'].includes(error.code)) throw error;
