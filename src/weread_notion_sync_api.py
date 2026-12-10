@@ -50,6 +50,7 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 
 from notion_client import Client
+from notion_client.errors import HTTPResponseError
 from weread_api import WeReadAPI
 from weread_gateway import WeReadGateway, WeReadRateLimitError, create_weread_client
 from weread_sync_queue import GistSyncState, SyncQueue
@@ -315,20 +316,24 @@ def add_children(notion: Client, page_id: str, children: list, after: Optional[s
     results = []
     for i in range(0, len(children), 100):
         time.sleep(0.3)
+        batch = children[i:i + 100]
+        kwargs = {"block_id": page_id, "children": batch}
+        if after:
+            kwargs["after"] = after
         try:
-            batch = children[i:i + 100]
-            kwargs = {"block_id": page_id, "children": batch}
-            if after:
-                kwargs["after"] = after
             resp = notion.blocks.children.append(**kwargs)
-            written = resp.get("results", [])
-            if len(written) != len(batch) or not all(b.get("id") for b in written):
-                raise RuntimeError("Notion append returned an incomplete result")
-            results.extend(written)
-            if after:
-                after = written[-1]["id"]
-        except Exception as e:
-            raise RuntimeError("Failed to append Notion blocks") from e
+        except HTTPResponseError as exc:
+            code = getattr(exc.code, "value", exc.code)
+            # The error message/body can include the user's note text.
+            raise RuntimeError(f"Failed to append Notion blocks (HTTP {exc.status}, {code})") from None
+        except Exception as exc:
+            raise RuntimeError(f"Failed to append Notion blocks ({type(exc).__name__})") from None
+        written = resp.get("results", [])
+        if len(written) != len(batch) or not all(b.get("id") for b in written):
+            raise RuntimeError(f"Notion append returned an incomplete result ({len(written)}/{len(batch)} blocks)")
+        results.extend(written)
+        if after:
+            after = written[-1]["id"]
     return results
 
 

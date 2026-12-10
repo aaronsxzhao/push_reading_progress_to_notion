@@ -25,6 +25,45 @@ class HeatmapTests(unittest.TestCase):
         self.assertEqual(result['dataSource'], 'weread_official_readdata')
         self.assertIn('updatedAt', result)
 
+    def test_full_check_ignores_future_zero_buckets_but_rejects_future_reading(self):
+        now = datetime.now(CST).replace(hour=0, minute=0, second=0, microsecond=0)
+        today = str(int(now.timestamp()))
+        tomorrow = str(int((now + timedelta(days=1)).timestamp()))
+        overall = {"registTime": int(now.timestamp()), "totalReadTime": 120}
+
+        for placeholder in (0, 30, -1, False):
+            with self.subTest(placeholder=placeholder):
+                api = Mock()
+                api.call.side_effect = [
+                    overall, {"dailyReadTimes": {today: 120, tomorrow: placeholder}},
+                ]
+                if type(placeholder) is int and placeholder == 0:
+                    result = compute_official(api)
+                    self.assertEqual(result["days"], {now.date().isoformat(): 120})
+                    self.assertEqual(result["totalSeconds"], 120)
+                    self.assertEqual(api.call.call_count, 2)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        compute_official(api)
+
+    def test_incremental_month_ignores_the_next_days_zero_bucket(self):
+        now = datetime.now(CST).replace(hour=0, minute=0, second=0, microsecond=0)
+        old = (now.replace(day=1) - timedelta(days=40)).date()
+        cache = {
+            "updatedAt": now.isoformat(), "dataSource": "weread_official_readdata",
+            "days": {old.isoformat(): 60},
+        }
+        api = Mock()
+        api.call.side_effect = [
+            {"registTime": int(now.timestamp()), "totalReadTime": 180},
+            {"readTimes": {}},
+            {"readTimes": {str(int(now.timestamp())): 120,
+                           str(int((now + timedelta(days=1)).timestamp())): 0}},
+        ]
+        data = compute_official(api, cache)
+        self.assertEqual(data["days"], {old.isoformat(): 60, now.date().isoformat(): 120})
+        self.assertEqual(api.call.call_count, 3)
+
     def test_monthly_fallback_does_not_use_annual_month_buckets(self):
         now = datetime.now(CST)
         ts = int(datetime(now.year, 1, 1, tzinfo=CST).timestamp())

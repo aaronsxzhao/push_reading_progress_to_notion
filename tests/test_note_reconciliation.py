@@ -3,7 +3,10 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import httpx
+from notion_client.errors import APIErrorCode, APIResponseError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import weread_notion_sync_api as sync
@@ -130,6 +133,17 @@ class NoteReconciliationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sync.sync_blocks_to_page(n, 'page', [sync.get_callout('new')])
         self.assertEqual(n.writes, [])
+
+    def test_append_error_reports_status_without_logging_note_text(self):
+        n = FakeNotion()
+        n.blocks.children.append = Mock(side_effect=APIResponseError(
+            httpx.Response(400, json={"message": "private text"}), "private text",
+            APIErrorCode.ValidationError,
+        ))
+        with self.assertRaisesRegex(RuntimeError, r"HTTP 400, validation_error") as failure:
+            sync.sync_blocks_to_page(n, "page", [sync.get_callout("private text")])
+        self.assertNotIn("private text", str(failure.exception))
+        self.assertEqual(n.rows["page"], [])
 
     def test_quote_read_failure_never_writes(self):
         n = FakeNotion([thought('mark', 'quote', 'r')])

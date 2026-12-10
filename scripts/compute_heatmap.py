@@ -8,6 +8,7 @@ periodic full checks, while the latest two months are refreshed on each run.
 """
 
 import json
+import math
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -87,19 +88,34 @@ def reusable_history(previous, now):
         return False
 
 
+def parse_daily_buckets(buckets, year, today, *, month=None):
+    if not isinstance(buckets, dict):
+        raise RuntimeError("Official daily buckets missing; old heatmap retained")
+    days = {}
+    current_period = year == today.year and month in (None, today.month)
+    for timestamp, seconds in buckets.items():
+        try:
+            day = datetime.fromtimestamp(int(timestamp), CST).date()
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise RuntimeError("Invalid official daily bucket timestamp; old heatmap retained") from None
+        if (type(seconds) not in (int, float) or seconds < 0
+                or (type(seconds) is float and not math.isfinite(seconds))):
+            raise RuntimeError("Invalid official daily reading duration; old heatmap retained")
+        # WeRead can include a zero-second bucket for tomorrow, including at a
+        # calendar boundary. It carries no reading data and must not fail a refresh.
+        if current_period and day > today and seconds == 0:
+            continue
+        if day.year != year or (month is not None and day.month != month) or day > today:
+            raise RuntimeError("Official daily reading bucket outside requested period; old heatmap retained")
+        if seconds:
+            days[day.isoformat()] = seconds
+    return days
+
+
 def read_month(api, year, month):
     data = api.call("/readdata/detail", mode="monthly",
                     baseTime=int(datetime(year, month, 1, tzinfo=CST).timestamp()))
-    if not isinstance(data.get("readTimes"), dict):
-        raise RuntimeError("Official daily buckets missing; old heatmap retained")
-    days = {}
-    for timestamp, seconds in data["readTimes"].items():
-        date = datetime.fromtimestamp(int(timestamp), CST)
-        if date.year != year or date.month != month or date.date() > datetime.now(CST).date() or isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
-            raise RuntimeError("Invalid official monthly bucket; old heatmap retained")
-        if seconds:
-            days[date.strftime("%Y-%m-%d")] = seconds
-    return days
+    return parse_daily_buckets(data.get("readTimes"), year, datetime.now(CST).date(), month=month)
 
 
 def compute_official(api, previous=None):
@@ -132,23 +148,10 @@ def compute_official(api, previous=None):
         if not buckets and annual.get("totalReadTime") == 0:
             buckets = {}
         if not isinstance(buckets, dict) or (not buckets and annual.get("totalReadTime", 0) > 0):
-            buckets = {}
             for month in range(1, (now.month if year == now.year else 12) + 1):
-                data = api.call("/readdata/detail", mode="monthly",
-                                baseTime=int(datetime(year, month, 1, tzinfo=CST).timestamp()))
-                if not isinstance(data.get("readTimes"), dict):
-                    raise RuntimeError("Official daily buckets missing; old heatmap retained")
-                for timestamp, seconds in data["readTimes"].items():
-                    date = datetime.fromtimestamp(int(timestamp), CST)
-                    if date.year != year or date.month != month:
-                        raise RuntimeError("Official daily bucket outside requested period")
-                    buckets[timestamp] = seconds
-        for timestamp, seconds in buckets.items():
-            date = datetime.fromtimestamp(int(timestamp), CST)
-            if date.year != year or date.date() > now.date() or not isinstance(seconds, (int, float)) or seconds < 0:
-                raise RuntimeError("Invalid official daily reading bucket")
-            if seconds:
-                days[date.strftime("%Y-%m-%d")] = seconds
+                days.update(read_month(api, year, month))
+        else:
+            days.update(parse_daily_buckets(buckets, year, datetime.now(CST).date()))
     result = summarize(days, overall["totalReadTime"], None, "weread_official_readdata")
     result["totalDays"] = overall.get("readDays", result["totalDays"])
     result["historyVerifiedAt"] = result["updatedAt"]
