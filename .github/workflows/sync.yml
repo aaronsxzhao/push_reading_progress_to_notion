@@ -56,12 +56,19 @@ jobs:
     - name: Install dependencies
       run: python -m pip install --timeout 30 --retries 3 -r requirements-sync.txt
 
-    - name: Restore chapter metadata cache
+    - name: Restore encrypted book metadata
+      if: ${{ env.WEREAD_API_KEY != '' }}
       uses: actions/cache/restore@v4
       with:
-        path: .cache/weread-metadata
-        key: weread-metadata-v2-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: weread-metadata-v2-
+        path: ${{ runner.temp }}/weread-metadata.enc
+        key: weread-metadata-v3-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: weread-metadata-v3-
+
+    - name: Open cached book metadata
+      if: ${{ env.WEREAD_API_KEY != '' }}
+      env:
+        WEREAD_METADATA_ARCHIVE: ${{ runner.temp }}/weread-metadata.enc
+      run: node scripts/weread_metadata_cache.cjs unpack
     
     - name: Fetch cookies from Gist (if configured)
       if: ${{ env.WEREAD_API_KEY == '' }}
@@ -120,12 +127,23 @@ jobs:
         echo "Starting WeRead to Notion sync..."
         python3 -u src/weread_notion_sync_api.py
 
-    - name: Save chapter metadata cache
-      if: ${{ always() && !cancelled() }}
+    - name: Encrypt book metadata for reuse
+      id: pack_metadata
+      if: ${{ always() && !cancelled() && env.WEREAD_API_KEY != '' }}
+      env:
+        WEREAD_METADATA_ARCHIVE: ${{ runner.temp }}/weread-metadata.enc
+      run: |
+        node scripts/weread_metadata_cache.cjs pack
+        if [ -s "$WEREAD_METADATA_ARCHIVE" ]; then
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save encrypted book metadata
+      if: ${{ always() && !cancelled() && steps.pack_metadata.outputs.ready == 'true' }}
       uses: actions/cache/save@v4
       with:
-        path: .cache/weread-metadata
-        key: weread-metadata-v2-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/weread-metadata.enc
+        key: weread-metadata-v3-${{ github.run_id }}-${{ github.run_attempt }}
 
   heatmap:
     if: ${{ inputs.heatmap_only }}
