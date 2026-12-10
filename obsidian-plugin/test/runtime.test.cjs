@@ -9,7 +9,7 @@ const SOURCE = '11111111111111111111111111111111', PAGE = '222222222222222222222
 const root = '微信读书自动摘录';
 const rt = text => [{ plain_text: text, text: { content: text } }];
 
-async function harness({ initialized = true, mobile = false, aliases = false, bookCount = 1, empty = false } = {}) {
+async function harness({ initialized = true, mobile = false, aliases = false, bookCount = 1, empty = false, lastReads = [] } = {}) {
   const data = new Map([[root + '/' + C.MARKER_NAME, C.markerText(SOURCE)], ['自己的笔记.md', '永久保留']]);
   const notices = [], calls = [], handlers = [], localReads = [], timers = new Map(); let tid = 0, requestsPending = 0, maxConcurrent = 0;
   const changed = new Map(); let failPage = null;
@@ -53,7 +53,8 @@ async function harness({ initialized = true, mobile = false, aliases = false, bo
       if (args.url.endsWith('/query')) {
         const query = JSON.parse(args.body), offset = Number(query.start_cursor || 0);
         const pages = aliases ? [page, oldPage] : Array.from({ length: bookCount }, (_, n) => ({ ...page, id: n ? n.toString(16).padStart(32, '0') : PAGE, last_edited_time: changed.get(n)?.version || version,
-          properties: { ...page.properties, Title: { type: 'title', title: rt('测试书' + (n || '')) } } }));
+          properties: { ...page.properties, Title: { type: 'title', title: rt('测试书' + (n || '')) },
+            'Last Read At': { type: 'date', date: lastReads[n] ? { start: lastReads[n] } : null } } }));
         json = { results: pages.slice(offset, offset + 100), has_more: offset + 100 < pages.length, next_cursor: offset + 100 < pages.length ? String(offset + 100) : null };
       }
       else if (args.url.includes('/pages/')) {
@@ -122,6 +123,20 @@ test('mobile-like runtime loads and syncs without Node or Electron APIs', async 
   const h = await harness({ mobile: true }); await h.plugin.sync(true);
   assert.equal([...h.data.keys()].filter(k => k.includes('【自动摘录】')).length, 1);
   assert.equal(h.calls.length, 3);
+});
+test('recent reads refreshes from the existing listing on mobile without rereading excerpts', async () => {
+  const lastReads = ['2026-12-10'];
+  const h = await harness({ mobile: true, lastReads });
+  await h.plugin.sync(true);
+  const path = root + '/最近读过.md';
+  assert.match(h.data.get(path), /2026-12-10[\s\S]*\[测试书\]\(<\.\//);
+  h.calls.length = 0;
+  lastReads[0] = '2026-12-11';
+  await h.plugin.sync(true);
+  assert.equal(h.calls.length, 1);
+  assert.ok(h.calls[0].url.endsWith('/query'));
+  assert.match(h.data.get(path), /2026-12-11[\s\S]*\[测试书\]\(<\.\//);
+  assert.equal(h.data.get('自己的笔记.md'), '永久保留');
 });
 test('desktop and mobile automatically consolidate legacy titles without opening a source chooser', async () => {
   for (const mobile of [false, true]) {

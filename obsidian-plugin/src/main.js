@@ -244,6 +244,11 @@ class ExcerptsPlugin extends Plugin {
         }
       }
       check();
+      try { await store.writeRecentReads(root, groups); }
+      catch (error) {
+        if (['cancelled', 'folder_changed'].includes(error.code)) throw error;
+        details.push('最近读过：' + (error instanceof Core.SyncError ? error.message : '本次未能更新页面。'));
+      }
       const currentIds = new Set(pages.map(p => Core.cleanId(p.id)));
       const missing = initialFiles.filter(f => !currentIds.has(f.meta.pageId) && !groups.has(f.meta.bookKey));
       if (missing.length) details.push(`${missing.length} 个旧摘录的来源本次未查到，已保留原文件。`);

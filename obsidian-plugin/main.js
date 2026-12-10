@@ -8,7 +8,11 @@ const PLUGIN_ID = 'weread-notion-excerpts';
 const MARKER_NAME = '_微信读书同步标识.md';
 const FILE_PREFIX = '<!-- weread-notion-excerpts:';
 const MARKER_PREFIX = '<!-- weread-notion-folder:';
+const RECENT_READS_NAME = '最近读过.md';
+const RECENT_READS_PREFIX = '<!-- weread-recent-reads:';
 const API_VERSION = '2025-09-03';
+const BEIJING_OFFSET = 8 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 class SyncError extends Error {
   constructor(code, message) { super(message); this.name = 'SyncError'; this.code = code; }
@@ -156,6 +160,58 @@ function isWereadPage(page) {
 }
 function bookBody(book, rendered) {
   return `> 自动同步自 Notion；请将自己的笔记写在其他文件中。\n\n${book.author ? '作者：' + escapeMd(book.author) + '\n\n' : ''}[在 Notion 中查看](https://www.notion.so/${book.pageId})\n\n---\n\n${rendered.markdown || '（Notion 当前没有摘录正文。）'}\n`;
+}
+function beijingDay(ms) { return new Date(ms + BEIJING_OFFSET).toISOString().slice(0, 10); }
+function lastReadTime(date) {
+  const start = date?.start;
+  if (typeof start !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T)/.test(start)) return NaN;
+  if (start.length === 10) {
+    const time = Date.parse(start + 'T00:00:00+08:00');
+    return Number.isFinite(time) && beijingDay(time) === start ? time : NaN;
+  }
+  if (!date.time_zone) return Date.parse(start);
+  // Notion can return a wall-clock time and a separate IANA zone.
+  try {
+    const formatter = new Intl.DateTimeFormat('en', { timeZone: date.time_zone, timeZoneName: 'longOffset' });
+    const offset = time => formatter.formatToParts(time).find(part => part.type === 'timeZoneName').value.slice(3) || '+00:00';
+    const candidate = Date.parse(start + offset(Date.parse(start + 'Z')));
+    return Date.parse(start + offset(candidate));
+  } catch (_) { return NaN; }
+}
+function recentReadsBody(root, groups, files, now) {
+  const entries = [];
+  for (const [bookKey, items] of groups) {
+    let latest;
+    for (const { page, book } of items) {
+      const time = lastReadTime(page.properties?.['Last Read At']?.date);
+      if (Number.isFinite(time) && (!latest || time > latest.time)) latest = { book, time };
+    }
+    if (!latest) continue;
+    const sourceIds = new Set(items.map(({ book }) => book.pageId));
+    const matches = files.filter(({ meta }) => meta.bookKey === bookKey || sourceIds.has(meta.pageId));
+    const linkedBook = matches.length === 1 ? items.find(({ book }) => book.pageId === matches[0].meta.pageId)?.book : null;
+    const title = escapeMd((linkedBook || latest.book).title.replace(/\s+/g, ' ').trim());
+    let line = title + (matches.length ? '（摘录待核对）' : '（暂无摘录）');
+    if (matches.length === 1) {
+      // Both files travel with the folder. Keep targets relative to this note.
+      const relative = matches[0].path.slice(root.length + 1).split('/').map(encodeURIComponent).join('/');
+      line = `[${title}](<./${relative}>)`;
+    }
+    entries.push({ time: latest.time, title, bookKey, line });
+  }
+  entries.sort((a, b) => b.time - a.time || a.title.localeCompare(b.title, 'zh-CN') || a.bookKey.localeCompare(b.bookKey));
+  const today = beijingDay(now), yesterday = beijingDay(now - DAY_MS);
+  const days = new Map([[today, []], [yesterday, []]]);
+  for (const entry of entries) {
+    const day = beijingDay(entry.time);
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push('- ' + entry.line);
+  }
+  const sections = [...days.keys()].sort().reverse().map(day => {
+    const heading = day === today ? `今天 · ${day}` : day === yesterday ? `昨天 · ${day}` : day;
+    return `## ${heading}\n\n${days.get(day).join('\n') || '暂无这天的最后阅读记录。'}`;
+  });
+  return `> 按 Notion 记录的最后阅读时间排序，日期为北京时间。\n\n${sections.join('\n\n')}\n`;
 }
 function bookFilename(book) {
   let title = book.title.replace(/[\\/:*?"<>|\[\]#^\x00-\x1f\x7f]/g, '_').replace(/[. ]+$/g, '').trim() || '未命名';
@@ -362,10 +418,34 @@ class ExcerptStore {
     this.indexMemo = next;
     return found;
   }
-  async write(root, book, rendered) {
+  async checkFolder(root) {
     // Recheck the marker before each write: moving/removing a folder mid-run must not recreate it.
     const markerPath = root + '/' + MARKER_NAME;
     if (!this.io.exists(markerPath) || parseMarker(await this.io.read(markerPath))?.sourceId !== this.sourceId) fail('folder_changed', '同步目录已移动或暂不可用，本次停止写入，下次会重新查找。');
+  }
+  async writeRecentReads(root, groups, now = Date.now()) {
+    await this.checkFolder(root);
+    const path = root + '/' + RECENT_READS_NAME;
+    const body = recentReadsBody(root, groups, await this.index(root), now);
+    const current = this.io.exists(path) ? await this.io.read(path) : null;
+    if (current !== null) {
+      const parsed = commentValue(current, RECENT_READS_PREFIX);
+      if (parsed?.meta?.schema !== 1 || parsed.meta.sourceId !== this.sourceId) {
+        fail('occupied', '已有同名文件，已保留。');
+      }
+      if (parsed.body === body) return;
+      if (parsed.meta.bodyHash !== await digest(parsed.body)) fail('manual_edit', '此页已手动修改，已保留。');
+    }
+    const meta = { schema: 1, sourceId: this.sourceId, bodyHash: await digest(body) };
+    const text = `${RECENT_READS_PREFIX}${JSON.stringify(meta)} -->\n${body}`;
+    if (current === null) await this.io.create(path, text);
+    else await this.io.process(path, actual => {
+      if (actual !== current) fail('concurrent', '此页在同步期间发生变化，已保留。');
+      return text;
+    });
+  }
+  async write(root, book, rendered) {
+    await this.checkFolder(root);
     const all = await this.index(root);
     const matches = all.filter(f => f.meta.pageId === book.pageId || f.meta.bookKey === book.bookKey || book.sourcePageIds?.includes(f.meta.pageId));
     if (matches.length > 1) fail('file_duplicate', `《${book.title}》存在多个自动摘录副本，未修改任何副本。`);
@@ -694,6 +774,11 @@ class ExcerptsPlugin extends Plugin {
         }
       }
       check();
+      try { await store.writeRecentReads(root, groups); }
+      catch (error) {
+        if (['cancelled', 'folder_changed'].includes(error.code)) throw error;
+        details.push('最近读过：' + (error instanceof Core.SyncError ? error.message : '本次未能更新页面。'));
+      }
       const currentIds = new Set(pages.map(p => Core.cleanId(p.id)));
       const missing = initialFiles.filter(f => !currentIds.has(f.meta.pageId) && !groups.has(f.meta.bookKey));
       if (missing.length) details.push(`${missing.length} 个旧摘录的来源本次未查到，已保留原文件。`);

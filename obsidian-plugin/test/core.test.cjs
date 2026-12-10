@@ -82,6 +82,64 @@ test('moving the whole folder is discovered on a second device and no old direct
   assert.equal((await second.index(moved)).length, 1);
   assert.equal(io.exists(root), false);
 });
+test('recent reads sorts real timestamps across Beijing midnight and links only to confirmed local files', async () => {
+  const { io, store, root } = await initialized();
+  const reading = (id, title, start, timeZone = null, bookId = null) => {
+    const result = page(id);
+    result.properties.Title.title = rt(title);
+    result.properties['Last Read At'] = { type: 'date', date: { start, time_zone: timeZone } };
+    if (bookId) result.properties['WeRead Book ID'] = { type: 'rich_text', rich_text: rt(bookId) };
+    return result;
+  };
+  const original = reading(PAGE, '当日有摘录 (节选)', '2026-12-10', null, '123');
+  const alias = reading(PAGE2, '同一本的旧书名', '2026-12-10T16:16:00Z', null, '123');
+  const namedZone = reading('5'.repeat(32), '当天较早', '2026-12-10T08:05:00', 'America/Los_Angeles');
+  const yesterday = reading('6'.repeat(32), '昨天的书', '2026-12-10');
+  const older = reading('7'.repeat(32), '较早的书', '2026-12-08');
+  const invalid = reading('8'.repeat(32), '坏日期', '2026-02-30');
+  const canonical = C.describePage(original);
+  await store.write(root, canonical, rendered('原文'));
+  const groups = C.groupPages([older, invalid, original, namedZone, yesterday, alias]);
+  await store.writeRecentReads(root, groups, Date.parse('2026-12-10T17:00:00Z'));
+  const text = await io.read(root + '/最近读过.md');
+  assert.match(text, /## 今天 · 2026-12-11[\s\S]*当日有摘录 \(节选\)[\s\S]*当天较早（暂无摘录）[\s\S]*## 昨天 · 2026-12-10[\s\S]*昨天的书[\s\S]*## 2026-12-08/);
+  assert.doesNotMatch(text, /旧书名|坏日期|原文/);
+  const target = text.match(/\[当日有摘录 \(节选\)\]\(<\.\/([^>]+)>\)/)[1];
+  assert.equal(decodeURIComponent(target), C.bookFilename(canonical));
+});
+test('recent reads preserves a hand-written file and edits to a generated page', async () => {
+  const { io, store, root } = await initialized();
+  const path = root + '/最近读过.md';
+  const day = Date.parse('2026-12-10T00:00:00Z');
+  await io.create(path, '本人的阅读笔记');
+  await assert.rejects(store.writeRecentReads(root, new Map(), day), { code: 'occupied' });
+  assert.equal(await io.read(path), '本人的阅读笔记');
+  io.data.delete(path);
+  await store.writeRecentReads(root, new Map(), day);
+  io.data.set(path, (await io.read(path)) + '\n我的手写备忘\n');
+  await assert.rejects(store.writeRecentReads(root, new Map(), day + 86400000), { code: 'manual_edit' });
+  assert.match(await io.read(path), /我的手写备忘/);
+});
+test('recent reads travels with its folder and skips identical writes on another device', async () => {
+  const { io, store, root } = await initialized();
+  const reading = page();
+  reading.properties['Last Read At'] = { type: 'date', date: { start: '2026-12-10' } };
+  const groups = C.groupPages([reading]);
+  const day = Date.parse('2026-12-10T00:00:00Z');
+  await store.write(root, book(), rendered('原文'));
+  await store.writeRecentReads(root, groups, day);
+  const original = await io.read(root + '/最近读过.md');
+  const moved = '阅读/' + root;
+  io.move(root, moved);
+  const second = new C.ExcerptStore(io, SOURCE);
+  const before = io.writes.length;
+  await second.writeRecentReads(await second.resolveFolder(), groups, day);
+  assert.equal(io.writes.length, before);
+  assert.equal(await io.read(moved + '/最近读过.md'), original);
+  await second.writeRecentReads(moved, groups, day + 86400000);
+  assert.match(await io.read(moved + '/最近读过.md'), /昨天 · 2026-12-10[\s\S]*\[测试书\]\(<\.\//);
+  assert.deepEqual([...io.data.keys()].filter(path => path.endsWith('/最近读过.md')), [moved + '/最近读过.md']);
+});
 test('missing marker pauses; does not silently recreate folder', async () => {
   const { io, store, root } = await initialized(); io.data.delete(root + '/' + C.MARKER_NAME);
   const n = io.writes.length;
