@@ -34,7 +34,9 @@ from datetime import datetime
 from typing import Optional, Dict, Any, Tuple, List
 
 import yaml
-from weread_identity import book_id_string, public_cover_book_id
+from weread_identity import (
+    author_key, book_id_string, is_store_book, public_cover_book_id, publisher_cover_key,
+)
 from notion_client import Client
 from dateutil import parser as dtparser
 from watchdog.observers import Observer
@@ -639,15 +641,70 @@ def is_weread_page(page):
     return {item.get("name") for item in sources} == {SOURCE_WEREAD}
 
 
+def _page_text(page, name, kind="rich_text"):
+    return "".join(item.get("plain_text", item.get("text", {}).get("content", ""))
+                   for item in page.get("properties", {}).get(name, {}).get(kind, []))
+
+
 def weread_cover_book_id(page):
-    explicit = "".join(item.get("plain_text", item.get("text", {}).get("content", ""))
-                       for item in page.get("properties", {}).get("WeRead Book ID", {}).get("rich_text", []))
+    explicit = _page_text(page, "WeRead Book ID")
     if explicit:
         if not book_id_string(explicit):
             raise ValueError("Invalid WeRead Book ID; refusing title-based fallback")
         return explicit
     cover = page.get("cover") or {}
     return public_cover_book_id(cover.get("external", {}).get("url")) or None
+
+
+def _legacy_covers(page):
+    """Historical syncs stored the image in different Notion properties."""
+    cover = page.get("cover") or {}
+    yield cover.get("external", {}).get("url")
+    prop = page.get("properties", {}).get(PROP_COVER_IMAGE, {})
+    yield prop.get("url")
+    yield _page_text(page, PROP_COVER_IMAGE)
+    for item in prop.get("files", []):
+        yield item.get("external", {}).get("url")
+
+
+def _legacy_match(page, fields, title_name):
+    """Only infer a missing ID for a unique, compatible catalog edition."""
+    if _page_text(page, title_name, "title") != fields["title"]:
+        return False
+    old_author = _page_text(page, PROP_AUTHOR)
+    author = fields.get("author") or ""
+    book_id = str(fields.get("book_id") or "")
+    if not book_id:  # Local Markdown watcher has no catalog identity to bind.
+        return not author or old_author == author
+    if not is_store_book(book_id):  # Each private upload has its own ID.
+        return False
+    old_key, incoming_key = author_key(old_author), author_key(author)
+    if old_key and incoming_key and old_key != incoming_key:
+        return False
+
+    covers = [url for url in _legacy_covers(page) if isinstance(url, str) and url]
+    if any(url.startswith("https://res.weread.qq.com/wrepub/CB_") for url in covers):
+        return False
+    cover_ids = {public_cover_book_id(url) for url in covers} - {""}
+    if cover_ids and cover_ids != {book_id}:
+        return False
+    incoming_cover = fields.get("cover_image")
+    if public_cover_book_id(incoming_cover) not in ("", book_id):
+        raise ValueError("WeRead cover belongs to another book; refusing to link the page")
+    old_assets = {key for url in covers if (key := publisher_cover_key(url))}
+    incoming_asset = publisher_cover_key(incoming_cover)
+    old_words = page.get("properties", {}).get("Total Words", {}).get("number")
+    words = fields.get("total_words")
+    have_words = all(type(n) in (int, float) and n > 0 for n in (old_words, words))
+    if (have_words and old_words != words) or (
+            old_assets and incoming_asset and old_assets != {incoming_asset}):
+        raise ValueError("Unlinked WeRead edition has conflicting word count or cover; refusing to guess")
+    # Preserve exact author matches. Relaxing the author comparison requires
+    # independent evidence from both the publisher cover and the word count.
+    same_cover = bool(cover_ids) or (incoming_asset and old_assets == {incoming_asset})
+    if not old_key or not incoming_key or (old_author != author and not (have_words and same_cover)):
+        raise ValueError("Insufficient evidence to link a WeRead page; refusing to update or duplicate it")
+    return True
 
 
 def find_weread_page(notion, database_id, db_props, fields, matching_pages):
@@ -666,8 +723,7 @@ def find_weread_page(notion, database_id, db_props, fields, matching_pages):
         # Once assigned, an explicit ID pins the destination across future renames.
         def rank(page):
             props = page.get("properties", {})
-            name = "".join(i.get("plain_text", i.get("text", {}).get("content", ""))
-                           for i in props.get(title_name, {}).get("title", []))
+            name = _page_text(page, title_name, "title")
             return (not bool(props.get("WeRead Book ID", {}).get("rich_text")),
                     name != title, page.get("created_time", ""), page["id"])
         return min(candidates, key=rank), candidates
@@ -675,14 +731,14 @@ def find_weread_page(notion, database_id, db_props, fields, matching_pages):
         raise ValueError("WeRead book is missing its title")
     filters = [{"property": title_name, "title": {"equals": title}},
                {"property": PROP_SOURCE, "multi_select": {"contains": SOURCE_WEREAD}}]
-    if fields.get("author") and PROP_AUTHOR in db_props:
-        filters.append({"property": PROP_AUTHOR, "rich_text": {"equals": fields["author"]}})
+    # Author punctuation and country prefixes can change between catalog feeds.
+    # Filter by author locally so the old page isn't hidden by an exact API filter.
     # A failed query must stop this book; never fall back to an unscoped search.
     response = notion.databases.query(database_id=database_id, filter={"and": filters}, page_size=100)
     if response.get("has_more"):
         raise ValueError("Ambiguous WeRead title match: too many results")
     exact, legacy = [], []
-    for page in response.get("results", []):
+    for page in response["results"]:
         if not is_weread_page(page) or page.get("archived") or page.get("in_trash"):
             continue
         known_id = weread_cover_book_id(page)
@@ -693,6 +749,7 @@ def find_weread_page(notion, database_id, db_props, fields, matching_pages):
             legacy.append(page)
     if exact:
         return min(exact, key=lambda page: (page.get("created_time", ""), page["id"])), exact
+    legacy = [page for page in legacy if _legacy_match(page, fields, title_name)]
     if len(legacy) > 1:
         raise ValueError("Multiple unlinked WeRead pages match title/author; refusing to guess the edition")
     return (legacy[0] if legacy else None), []
@@ -864,9 +921,10 @@ def upsert_page(notion: Client, database_id: str, db_props: Dict[str, Any], fiel
             if old_id and old_id != fresh_id:
                 raise ValueError("WeRead Book ID changed before write; refusing update")
             if not fresh_id:
-                identity_props = (get_title_property_name(db_props), PROP_AUTHOR)
-                if any(existing.get("properties", {}).get(name) != fresh.get("properties", {}).get(name)
-                       for name in identity_props):
+                identity_props = (get_title_property_name(db_props), PROP_AUTHOR, PROP_COVER_IMAGE, "Total Words")
+                if existing.get("cover") != fresh.get("cover") or any(
+                        existing.get("properties", {}).get(name) != fresh.get("properties", {}).get(name)
+                        for name in identity_props):
                     raise ValueError("Unlinked WeRead page changed before write; refusing update")
             update_props = build_update_props(notion, existing["id"], db_props, fields, existing_page=fresh)
             update_props.update(weread_identity_props(db_props, fields))

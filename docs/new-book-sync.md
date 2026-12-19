@@ -76,18 +76,25 @@ genre map. Unmapped categories retain their original official label instead of
 being discarded. Personal ratings and review fields are not invented from the
 community rating or from the mere absence of a review.
 
-Legacy WeRead pages whose official cover URL explicitly identifies the same
-book ID are recognized as aliases of one book, even if their titles differ.
-Only pages exclusively tagged WeRead and recognized official cover URL patterns participate.
-Stable book ID matches take priority over title matches. If no ID match exists,
-title-and-author search is restricted to WeRead; known conflicting cover IDs are
-excluded. Failed queries never fall back to an unscoped title search. Each existing
-page's source is checked again before building its update. Paperback, Kindle,
-unlabelled and mixed-source records are excluded without changing their sources.
-A renamed book reuses its recognized page and updates its title instead of
-creating another copy. Notes sync to that canonical page. Empty redundant aliases
-are checked and moved to recoverable trash; unique content and personal fields
-are never discarded automatically.
+## Matching historical pages
+
+Only pages exclusively tagged WeRead participate. A stored WeRead Book ID takes
+priority. Recognized official page covers can also supply a catalog ID, including
+numeric CDN paths where the directory and filename carry the same ID. Renames
+reuse the matched page. Private uploads with distinct IDs stay separate.
+
+If there is no ID match, the sync queries WeRead rows with the same title and
+compares authors locally. An exact author match must have no conflicting word
+count or publisher cover. If authors differ only in a recognized nationality
+prefix, spacing or typography, the sync also requires matching positive word
+counts and matching official cover evidence. An opaque publisher image is
+supporting evidence only. The comparison leaves the stored author unchanged.
+
+The sync rechecks source and identity evidence before writing the ID to the
+original page. Ambiguous or insufficient evidence stops the book for review.
+Matching by metadata never authorizes trashing another page. Only verified
+same-ID aliases can enter the existing empty-page cleanup, which protects
+distinct content and personal fields.
 
 GitHub's regular 10:00 and 18:00 (Asia/Shanghai) runs use the official shelf
 and notebook lists to plan up to 16 detailed book checks. Previously failed
