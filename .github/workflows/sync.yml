@@ -21,7 +21,8 @@ on:
   repository_dispatch:  # Webhook trigger from anywhere
     types: [sync]
   schedule:
-    - cron: '0 2,10 * * *'  # Daily at 10:00 and 18:00 Asia/Shanghai; GitHub may delay dispatch
+    - cron: '0 6 * * *'    # 14:00 Asia/Shanghai
+    - cron: '30 14 * * *'  # 22:30 Asia/Shanghai
 
 permissions:
   contents: read

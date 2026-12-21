@@ -11,7 +11,8 @@ on:
       COOKIE_GIST_ID:
         required: true
   schedule:
-    - cron: '25 2,10 * * *'  # 10:25 and 18:25 Asia/Shanghai
+    - cron: '25 6 * * *'   # 14:25 Asia/Shanghai
+    - cron: '55 14 * * *'  # 22:55 Asia/Shanghai
 
 permissions:
   contents: read

@@ -11,7 +11,7 @@ automatically or bypassed. Imported books returned in the shelf remain eligible
 for syncing, with missing information subject to the same validation as other books.
 
 The twice-daily sync includes shelf books and personal notebooks outside the shelf.
-The configured schedule is 10:00 and 18:00 Asia/Shanghai (02:00 and 10:00 UTC).
+The configured schedule is 14:00 and 22:30 Asia/Shanghai (06:00 and 14:30 UTC).
 GitHub scheduled events can be delayed or dropped under load; these are requested
 start times, not guaranteed start or completion times. An independent cloud
 scheduler can use the existing workflow_dispatch endpoint if punctual triggering
@@ -96,7 +96,7 @@ Matching by metadata never authorizes trashing another page. Only verified
 same-ID aliases can enter the existing empty-page cleanup, which protects
 distinct content and personal fields.
 
-GitHub's regular 10:00 and 18:00 (Asia/Shanghai) runs use the official shelf
+GitHub's two daily syncs use the official shelf
 and notebook lists to plan up to 16 detailed book checks. Previously failed
 or interrupted checks go first, followed by new books and changes signalled by
 the official lists. The oldest checks rotate through the remaining slots, with
@@ -111,8 +111,9 @@ manual recovery, set `book_ids` to a comma-separated list of current WeRead IDs.
 Leave it empty for the regular batch or select `full_sync` for an explicit scan
 of every book. GitHub's separate chapter cache contains only public metadata.
 
-`Refresh WeRead Heatmap` runs separately at 10:25 and 18:25 (Asia/Shanghai) and
-can also run on demand. Book sync and heatmap jobs share a queue so their
+`Refresh WeRead Heatmap` is scheduled separately at 14:25 and 22:55 Asia/Shanghai
+(06:25 and 14:55 UTC), 25 minutes after each scheduled book sync. It can also
+run on demand. Book sync and heatmap jobs share a queue so their
 requests do not run at the same time. A book sync failure cannot skip the
 heatmap workflow.
 
