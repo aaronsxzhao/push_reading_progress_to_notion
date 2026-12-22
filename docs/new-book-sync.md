@@ -1,14 +1,11 @@
 # New book synchronization
 
-The gateway uses official Skills 1.0.5, reviewed against Tencent's
-[`d98e66e` contract update](https://github.com/Tencent/WeChatReading/commit/d98e66ee60a8c7bcd35da549d0643c4470439643).
-Relative to 1.0.4, the consumed shelf/book interfaces add optional `readerLink`
-fields; progress, personal-note pagination and statistics contracts are unchanged.
-This sync does not display book navigation links. Every gateway request, including
-heatmap requests, reports the reviewed version. An `upgrade_info` response still
-stops syncing until the next contract has been reviewed; versions are not adopted
-automatically or bypassed. Imported books returned in the shelf remain eligible
-for syncing, with missing information subject to the same validation as other books.
+The book sync and heatmap use [WeRead Skills 1.0.7](https://github.com/Tencent/WeChatReading/blob/0db7d475d3fa959fa630d47b7df3fbc0c92ee3c9/skills/SKILL.md).
+Every request sends the reviewed `skill_version` alongside the API name and
+parameters. When a successful reply contains both business data and an
+`upgrade_info` notice, the client logs the notice once and uses that reply.
+A notice alone cannot count as a successful read. Imported books follow the
+same validation rules as catalog books.
 
 The twice-daily sync includes shelf books and personal notebooks outside the shelf.
 The configured schedule is 14:00 and 22:30 Asia/Shanghai (06:00 and 14:30 UTC).
@@ -17,6 +14,14 @@ start times, not guaranteed start or completion times. An independent cloud
 scheduler can use the existing workflow_dispatch endpoint if punctual triggering
 is required. See https://docs.github.com/en/actions/how-tos/troubleshoot-workflows.
 Runs update the existing WeRead page and deduplicate notes.
+
+The sync checks the IDs, order, text, note type and child flags returned by
+Notion. If the response is missing or inconsistent, it reads the page again.
+It accepts the batch only if the new blocks appear at the intended position,
+the previous block IDs remain in order and all nested quotes match. It then
+continues from the confirmed block ID. If verification fails, the incremental
+queue retains the book. The next run checks what already exists before
+adding missing notes. The sync never blindly resends an uncertain append.
 
 Start-date policy:
 

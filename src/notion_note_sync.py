@@ -57,6 +57,62 @@ def note_key(block, children=()):
                                        for child in children))
 
 
+def _read_inserted_blocks(notion, page_id, before_ids, offset, batch):
+    """Prove exactly one contiguous insertion without counting pre-existing notes."""
+    current = list_blocks(notion, page_id)
+    end = offset + len(batch)
+    ids = [block["id"] for block in current]
+    if len(ids) != len(before_ids) + len(batch) or ids[:offset] + ids[end:] != before_ids:
+        return None
+    inserted = current[offset:end]
+    for actual, expected in zip(inserted, batch):
+        quotes = expected[expected["type"]].get("children", [])
+        if actual.get("has_children") != bool(quotes):
+            return None
+        children = list_blocks(notion, actual["id"]) if quotes else []
+        if any(child.get("has_children") for child in children):
+            return None
+        if note_key(actual, children) != note_key(expected, quotes):
+            return None
+    return inserted
+
+
+def _matches_append(rows, batch, before_ids):
+    """Notion returns top-level blocks. Check the metadata available without extra reads."""
+    if not isinstance(rows, list) or len(rows) != len(batch):
+        return False
+    seen = set(before_ids)
+    for row, expected in zip(rows, batch):
+        block_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(block_id, str) or not block_id or block_id in seen:
+            return False
+        seen.add(block_id)
+        if (row.get("has_children") != bool(expected[expected["type"]].get("children"))
+                or note_prefix(row) != note_prefix(expected)):
+            return False
+    return True
+
+
+def confirm_append(notion, page_id, before_ids, offset, batch, response):
+    """Use the normal acknowledgement when possible. Never replay a doubtful write."""
+    rows = response.get("results") if isinstance(response, dict) else None
+    if _matches_append(rows, batch, before_ids) and not response.get("has_more"):
+        return rows
+
+    # An insert before a later chapter can return extra rows. Only a complete
+    # read can identify the new IDs and the anchor for the next batch.
+    count = len(rows) if isinstance(rows, list) else "unknown"
+    try:
+        inserted = _read_inserted_blocks(notion, page_id, before_ids, offset, batch)
+    except Exception as exc:
+        # Exception messages and response bodies may contain private note text.
+        raise RuntimeError(f"Notion append readback failed ({type(exc).__name__})") from None
+    if inserted is None:
+        raise RuntimeError(f"Notion append unverified ({count}/{len(batch)} results), stopping without resending")
+    print(f"[NOTION] Verified {len(inserted)} inserted blocks by readback ({count}/{len(batch)} results)")
+    return inserted
+
+
 def api_payload(block):
     """Source IDs are planning metadata, not unsupported Notion API fields."""
     if isinstance(block, list):
@@ -98,7 +154,7 @@ def prepare_blocks(blocks, grandchild, quote_factory):
 
 
 def plan_insertions(notion, page_id, incoming):
-    """Return (anchor ID, blocks) batches after fully reading relevant content.
+    """Return (anchor ID, blocks) batches and the ordered IDs before any writes.
 
     Legacy blocks have no source IDs. Match their complete content one-for-one
     across legacy sections, preserving multiplicity of distinct source records. Never
@@ -209,4 +265,4 @@ def plan_insertions(notion, page_id, incoming):
     batches.extend(anchored.items())
     if new_sections:
         batches.append((None, new_sections))
-    return batches, len(existing)
+    return batches, [block["id"] for block in existing]

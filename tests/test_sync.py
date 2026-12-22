@@ -77,11 +77,19 @@ class GatewayTests(unittest.TestCase):
         return response
 
     def test_flat_versioned_request(self):
-        self.api.session.post.return_value = self.response({'books': []})
-        self.api.call('/shelf/sync', count=20)
-        kwargs = self.api.session.post.call_args.kwargs
-        self.assertEqual(kwargs['json'], {'api_name': '/shelf/sync', 'skill_version': '1.0.6', 'count': 20})
-        self.assertEqual(kwargs['timeout'], 30)
+        for endpoint, params in [
+            ('/shelf/sync', {}),
+            ('/user/notebooks', {'count': 100, 'lastSort': 123}),
+            ('/book/bookmarklist', {'bookId': '123'}),
+            ('/review/list/mine', {'bookid': '123', 'synckey': 0, 'count': 100}),
+            ('/readdata/detail', {'mode': 'overall', 'baseTime': 0}),
+        ]:
+            with self.subTest(endpoint=endpoint):
+                self.api.session.post.return_value = self.response({})
+                self.api.call(endpoint, **params)
+                kwargs = self.api.session.post.call_args.kwargs
+                self.assertEqual(kwargs['json'], {'api_name': endpoint, 'skill_version': '1.0.7', **params})
+                self.assertEqual(kwargs['timeout'], 30)
 
     def test_business_errors_and_upgrade_stop(self):
         for data in [{'errcode': -2012}, {'errCode': -2013}, {'upgrade_info': {}}, []]:

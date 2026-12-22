@@ -127,6 +127,120 @@ class NoteReconciliationTests(unittest.TestCase):
         sync.sync_blocks_to_page(n, 'page', source)
         self.assertEqual([block_text(b) for b in n.rows['page']], ['one', 'old', 'new', 'two', 'two note', 'one'])
 
+    def test_extra_results_after_insert_verify_quote_then_finish_next_chapter(self):
+        one, two = sync.get_heading(2, 'one'), sync.get_heading(2, 'two')
+        old = [sync.get_callout(str(i)) for i in range(6)]
+        n = FakeNotion([one, two, *old])
+        source = [one, thought('short', 'first', 'a'), two, *old,
+                  sync.get_heading(2, 'three'), thought('short', 'second', 'b')]
+
+        def append(**kwargs):
+            response = n.append(**kwargs)
+            if len(n.writes) == 1:
+                # One requested insert, eight results including the next section.
+                response['results'].extend(n.rows['page'][-7:])
+            return response
+
+        n.blocks.children.append = append
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', source), (3, 0, 8))
+        self.assertEqual([block_text(b) for b in n.rows['page']], list(map(block_text, source)))
+        self.assertEqual([block_text(n.rows[b['id']][0]) for b in n.rows['page']
+                          if b['has_children']], ['first', 'second'])
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 0)
+        self.assertEqual(len(n.writes), 2)
+
+    def test_missing_ack_uses_readback_id_for_next_insert_across_pages(self):
+        one, two = sync.get_heading(2, 'one'), sync.get_heading(2, 'two')
+        n = FakeNotion([one, two])
+        source = [one] + [sync.get_callout(str(i)) for i in range(101)] + [two]
+
+        def append(**kwargs):
+            n.append(**kwargs)
+            return {'results': [{}]} if len(n.writes) == 2 else {}
+
+        n.blocks.children.append = append
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 101)
+        self.assertEqual(n.writes[1][1], n.rows['page'][100]['id'])
+        self.assertEqual([block_text(b) for b in n.rows['page']], list(map(block_text, source)))
+
+    def test_partial_append_stops_then_next_pass_writes_only_the_missing_note(self):
+        n = FakeNotion()
+        source = [thought('short', 'first', 'a'), thought('short', 'second', 'b')]
+
+        def partial(**kwargs):
+            return n.append(**{**kwargs, 'children': kwargs['children'][:1]})
+
+        n.blocks.children.append = partial
+        with self.assertRaises(RuntimeError):
+            sync.sync_blocks_to_page(n, 'page', source)
+        self.assertEqual(len(n.writes), 1)
+        n.blocks.children.append = n.append
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 1)
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 0)
+        self.assertEqual([block_text(n.rows[b['id']][0]) for b in n.rows['page']], ['first', 'second'])
+
+    def test_readback_rejects_old_id_wrong_position_text_role_or_quote(self):
+        one, two = sync.get_heading(2, 'one'), sync.get_heading(2, 'two')
+        source = [one, thought('short', 'private quote', 'a'), two]
+        for fault in ('old', 'position', 'text', 'role', 'quote', 'no quote', 'duplicate', 'read'):
+            with self.subTest(fault=fault):
+                n = FakeNotion([one, two, thought('short', 'other', 'b')])
+                def append(**kwargs):
+                    if fault == 'old':
+                        return {'results': [n.rows['page'][-1]]}
+                    kwargs['children'] = copy.deepcopy(kwargs['children'])
+                    note = kwargs['children'][0]
+                    if fault == 'position':
+                        kwargs.pop('after')
+                    elif fault == 'text':
+                        note['callout']['rich_text'] = sync.notion_text('different')
+                    elif fault == 'role':
+                        note['callout']['icon'] = {'emoji': '〰️'}
+                    elif fault == 'quote':
+                        note['callout']['children'] = [sync.get_quote('other')]
+                    elif fault == 'no quote':
+                        del note['callout']['children']
+                    elif fault == 'duplicate':
+                        kwargs['children'] = [note, note]
+                    elif fault == 'read':
+                        n.blocks.children.list = Mock(side_effect=RuntimeError('private quote'))
+                    response = n.append(**kwargs)
+                    if fault in ('text', 'role', 'no quote'):
+                        return response
+                    return {'results': []}
+
+                n.blocks.children.append = Mock(side_effect=append)
+                with self.assertRaises(RuntimeError) as error:
+                    sync.sync_blocks_to_page(n, 'page', source)
+                self.assertNotIn('private quote', str(error.exception))
+                n.blocks.children.append.assert_called_once()
+
+    def test_lost_response_checks_committed_content_without_another_append(self):
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                n = FakeNotion()
+                source = [thought('short', 'quote', 'a')]
+                def timeout(**kwargs):
+                    if committed:
+                        n.append(**kwargs)
+                    raise httpx.ReadTimeout('private text')
+
+                n.blocks.children.append = Mock(side_effect=timeout)
+                if committed:
+                    self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 1)
+                    self.assertEqual(sync.sync_blocks_to_page(n, 'page', source)[0], 0)
+                else:
+                    with self.assertRaises(RuntimeError) as error:
+                        sync.sync_blocks_to_page(n, 'page', source)
+                    self.assertNotIn('private text', str(error.exception))
+                n.blocks.children.append.assert_called_once()
+
+    def test_normal_ack_has_no_extra_reads(self):
+        n = FakeNotion()
+        n.blocks.children.list = Mock(wraps=n.list)
+        self.assertEqual(sync.sync_blocks_to_page(n, 'page', [thought('short', 'quote', 'a')])[0], 1)
+        n.blocks.children.list.assert_called_once_with(block_id='page', page_size=100)
+
     def test_more_than_100_insertions_preserve_order_and_pagination(self):
         n = FakeNotion([sync.get_heading(1, 'one')] + [sync.get_callout(str(i)) for i in range(101)] + [sync.get_heading(1, 'two')])
         source = [sync.get_heading(2, 'one')] + [sync.get_callout(str(i)) for i in range(205)]

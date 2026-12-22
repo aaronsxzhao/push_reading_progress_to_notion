@@ -49,8 +49,9 @@ except ImportError:
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
+from httpx import TransportError
 from notion_client import Client
-from notion_client.errors import HTTPResponseError
+from notion_client.errors import HTTPResponseError, RequestTimeoutError
 from weread_api import WeReadAPI
 from weread_gateway import WeReadGateway, WeReadRateLimitError, create_weread_client
 from weread_sync_queue import GistSyncState, SyncQueue
@@ -306,26 +307,35 @@ def get_existing_blocks(notion: Client, page_id: str) -> Dict[str, str]:
     return existing_blocks
 
 
-def add_children(notion: Client, page_id: str, children: list, after: Optional[str] = None) -> list:
-    """Append complete note blocks within Notion's request limits."""
-    from notion_note_sync import api_payload, append_batches
+def add_children(notion: Client, page_id: str, children: list, after: Optional[str] = None,
+                 *, page_ids: Optional[list] = None) -> list:
+    """Append complete notes and advance the ordered page snapshot after each confirmed batch."""
+    from notion_note_sync import api_payload, append_batches, confirm_append, list_blocks
+    if not children:
+        return []
+    if page_ids is None:
+        page_ids = [block["id"] for block in list_blocks(notion, page_id)]
     children = api_payload(children)
     results = []
+    offset = page_ids.index(after) + 1 if after else len(page_ids)
     for batch in append_batches(children):
         kwargs = {"block_id": page_id, "children": batch}
         if after:
             kwargs["after"] = after
         try:
             resp = notion.blocks.children.append(**kwargs)
+        except (RequestTimeoutError, TransportError):
+            # The server may have committed the batch before the response was lost.
+            resp = None
         except HTTPResponseError as exc:
             code = getattr(exc.code, "value", exc.code)
             # The error message/body can include the user's note text.
             raise RuntimeError(f"Failed to append Notion blocks (HTTP {exc.status}, {code})") from None
         except Exception as exc:
             raise RuntimeError(f"Failed to append Notion blocks ({type(exc).__name__})") from None
-        written = resp.get("results", [])
-        if len(written) != len(batch) or not all(b.get("id") for b in written):
-            raise RuntimeError(f"Notion append returned an incomplete result ({len(written)}/{len(batch)} blocks)")
+        written = confirm_append(notion, page_id, page_ids, offset, batch, resp)
+        page_ids[offset:offset] = [block["id"] for block in written]
+        offset += len(written)
         results.extend(written)
         if after:
             after = written[-1]["id"]
@@ -357,7 +367,8 @@ def sync_blocks_to_page(
     """Insert missing source notes in their chapter; never edit/delete old content."""
     from notion_note_sync import plan_insertions, prepare_blocks
     prepared = prepare_blocks(new_blocks, grandchild, get_quote)
-    batches, existing_count = plan_insertions(notion, page_id, prepared)
+    batches, page_ids = plan_insertions(notion, page_id, prepared)
+    existing_count = len(page_ids)
     if batches and book_id:
         page = notion.pages.retrieve(page_id=page_id)
         if (not is_weread_page(page) or page.get("archived") or page.get("in_trash")
@@ -365,7 +376,7 @@ def sync_blocks_to_page(
             raise RuntimeError("Notion page identity changed while planning note writes")
     added = 0
     for after, blocks in batches:
-        added += len(add_children(notion, page_id, blocks, after=after))
+        added += len(add_children(notion, page_id, blocks, after=after, page_ids=page_ids))
     return added, 0, existing_count
 
 
