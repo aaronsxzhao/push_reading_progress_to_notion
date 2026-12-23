@@ -425,6 +425,9 @@ class ExcerptStore {
     const body = recentReadsBody(root, groups, await this.index(root), now);
     const current = this.io.exists(path) ? await this.io.read(path) : null;
     if (current !== null) {
+      if (current.includes(RECENT_READS_PREFIX) && /^<<<<<<< /m.test(current) && /^=======\r?$/m.test(current) && /^>>>>>>> /m.test(current)) {
+        fail('git_conflict', '检测到 Git 合并冲突。已保留文件，请先备份并核对冲突内容。');
+      }
       const parsed = commentValue(current, RECENT_READS_PREFIX);
       if (parsed?.meta?.schema !== 1 || parsed.meta.sourceId !== this.sourceId) {
         fail('occupied', '已有同名文件，已保留。');

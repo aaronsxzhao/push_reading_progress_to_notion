@@ -120,6 +120,20 @@ test('recent reads preserves a hand-written file and edits to a generated page',
   await assert.rejects(store.writeRecentReads(root, new Map(), day + 86400000), { code: 'manual_edit' });
   assert.match(await io.read(path), /我的手写备忘/);
 });
+test('recent reads diagnoses nested Git conflicts without touching either side or other notes', async () => {
+  const { io, store, root } = await initialized();
+  const path = root + '/最近读过.md';
+  await store.writeRecentReads(root, new Map());
+  const generated = await io.read(path);
+  const merge = (a, b) => '<<<<<<< main\n' + a + '=======\n' + b + '>>>>>>> origin/main\n';
+  io.data.set(root + '/随笔.md', '自己的笔记');
+  for (const text of [merge(merge(generated, generated), '用户批注\n'), generated + merge('版本一\n', '版本二\n')]) {
+    io.data.set(path, text);
+    const before = [...io.data]; io.writes.length = 0;
+    await assert.rejects(store.writeRecentReads(root, new Map()), { code: 'git_conflict' });
+    assert.deepEqual([...io.data], before); assert.deepEqual(io.writes, []);
+  }
+});
 test('recent reads travels with its folder and skips identical writes on another device', async () => {
   const { io, store, root } = await initialized();
   const reading = page();

@@ -9,7 +9,7 @@ const SOURCE = '11111111111111111111111111111111', PAGE = '222222222222222222222
 const root = '微信读书自动摘录';
 const rt = text => [{ plain_text: text, text: { content: text } }];
 
-async function harness({ initialized = true, mobile = false, aliases = false, bookCount = 1, empty = false, lastReads = [] } = {}) {
+async function harness({ initialized = true, mobile = false, aliases = false, bookCount = 1, empty = false, lastReads = [], device = null } = {}) {
   const data = new Map([[root + '/' + C.MARKER_NAME, C.markerText(SOURCE)], ['自己的笔记.md', '永久保留']]);
   const notices = [], calls = [], handlers = [], localReads = [], timers = new Map(); let tid = 0, requestsPending = 0, maxConcurrent = 0;
   const changed = new Map(); let failPage = null;
@@ -41,7 +41,7 @@ async function harness({ initialized = true, mobile = false, aliases = false, bo
     setTimeout(fn, ms) { timers.set(++tid, { fn, ms }); return tid; },
     clearTimeout(id) { timers.delete(id); }
   };
-  const obsidian = { Plugin, PluginSettingTab: class {}, Setting: class {}, Notice: class { constructor(text) { notices.push(text); } }, Modal: class {}, TFile, TFolder,
+  const obsidian = { Plugin, Platform: { isMobile: mobile }, PluginSettingTab: class {}, Setting: class {}, Notice: class { constructor(text) { notices.push(text); } }, Modal: class {}, TFile, TFolder,
     requestUrl: async args => {
       requestsPending++; maxConcurrent = Math.max(maxConcurrent, requestsPending); calls.push(args);
       await Promise.resolve(); requestsPending--;
@@ -73,7 +73,7 @@ async function harness({ initialized = true, mobile = false, aliases = false, bo
   };
   const app = {
     isMobile: mobile,
-    loadLocalStorage: () => null, saveLocalStorage(key, value) { this.localSaved = JSON.parse(JSON.stringify(value)); }, secretStorage: { getSecret: () => 'synthetic-readonly-token' },
+    loadLocalStorage: () => device, saveLocalStorage(key, value) { this.localSaved = JSON.parse(JSON.stringify(value)); }, secretStorage: { getSecret: () => 'synthetic-readonly-token' },
     workspace: { onLayoutReady(fn) { this.ready = fn; } },
     vault: {
       getFiles: () => [...data.keys()].map(localFile),
@@ -157,12 +157,81 @@ test('startup schedules one debounced sync, without recurring polling', async ()
   await h.flushOpenTimer();
   assert.equal(h.timers.size, 0); assert.ok(h.calls.length);
 });
+test('Mac checks a vault opened in the background once, never on window switches', async () => {
+  const h = await harness();
+  h.document.hidden = true; h.app.workspace.ready(); await h.flushOpenTimer();
+  assert.match(h.plugin.report.summary, /新增 1 本/);
+  h.calls.length = 0; h.notices.length = 0; h.plugin.lastStarted = 0;
+  for (let i = 0; i < 30; i++) {
+    h.document.hidden = !h.document.hidden;
+    for (const e of h.handlers.filter(e => ['focus', 'visibilitychange'].includes(e.event))) e.fn();
+    await h.flushOpenTimer();
+  }
+  assert.equal(h.calls.length, 0); assert.equal(h.notices.length, 0);
+  h.document.hidden = false; await h.plugin.sync(true); assert.equal(h.calls.length, 1);
+});
+test('disabling automatic checks cancels a queued startup', async () => {
+  const h = await harness(); h.app.workspace.ready(); h.plugin.settings.automatic = false;
+  await h.flushOpenTimer(); assert.equal(h.calls.length, 0);
+});
 test('iPhone returning to foreground triggers a sync independently of any Mac', async () => {
   const h = await harness({ mobile: true });
   const visibility = h.handlers.find(x => x.event === 'visibilitychange');
   h.document.hidden = true; visibility.fn(); assert.equal(h.timers.size, 0);
   h.document.hidden = false; visibility.fn(); await h.flushOpenTimer();
   assert.ok(h.calls.length); assert.match(h.plugin.report.summary, /新增 1 本/);
+});
+test('iPhone cancels on lock and coalesces resume and focus even after a quick lock', async () => {
+  const h = await harness({ mobile: true });
+  const emit = name => h.handlers.find(e => e.event === name).fn();
+  const pending = h.plugin.sync(false);
+  h.document.hidden = true; emit('visibilitychange'); emit('focus');
+  await pending;
+  assert.equal(h.timers.size, 0); assert.equal(h.notices.length, 0);
+  assert.equal(h.data.has(root + '/最近读过.md'), false);
+  h.document.hidden = false; emit('visibilitychange'); emit('focus');
+  assert.equal(h.timers.size, 1); await h.flushOpenTimer();
+  assert.match(h.plugin.report.summary, /新增 1 本/);
+  assert.equal(h.data.get('自己的笔记.md'), '永久保留');
+});
+test('the same Git conflict stays silent across opens, reports details and alerts again after recovery', async () => {
+  const path = root + '/最近读过.md';
+  const h = await harness({ empty: true });
+  await h.plugin.sync(true);
+  const clean = h.data.get(path);
+  const conflict = '<<<<<<< main\n' + clean + '=======\n' + clean + '我的备忘\n>>>>>>> origin/main\n';
+  const auto = async runner => { runner.plugin.lastStarted = 0; await runner.plugin.sync(false); };
+  h.data.set(path, conflict); h.notices.length = 0;
+  await auto(h); await auto(h);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.plugin.report.details.join(''), /最近读过.*Git 合并冲突/);
+  assert.equal(h.data.get(path), conflict);
+  assert.doesNotMatch(JSON.stringify(h.app.localSaved), /我的备忘|Git 合并冲突|synthetic-readonly-token/);
+  const reopened = await harness({ empty: true, device: h.app.localSaved });
+  reopened.data.set(path, conflict);
+  await auto(reopened); assert.equal(reopened.notices.length, 0);
+  assert.match(reopened.plugin.report.details.join(''), /Git 合并冲突/);
+  await reopened.plugin.sync(true);
+  assert.equal(reopened.notices.length, 2);
+  reopened.notices.length = 0;
+  reopened.data.set(path, clean); await auto(reopened); assert.equal(reopened.notices.length, 0);
+  reopened.data.set(path, conflict); await auto(reopened); assert.equal(reopened.notices.length, 1);
+  assert.equal(reopened.data.get(path), conflict);
+});
+test('an interrupted run preserves previous problems and distinct failures still alert', async () => {
+  const h = await harness({ empty: true });
+  const path = root + '/最近读过.md';
+  const auto = async () => { h.plugin.lastStarted = 0; await h.plugin.sync(false); };
+  h.data.set(path, '我的个人清单'); await auto(); await auto(); assert.equal(h.notices.length, 1);
+  const secret = h.app.secretStorage.getSecret;
+  h.app.secretStorage.getSecret = () => null;
+  await auto(); await auto(); assert.equal(h.notices.length, 2);
+  h.app.secretStorage.getSecret = secret;
+  await auto(); assert.equal(h.notices.length, 2);
+  assert.match(h.plugin.report.details.join(''), /同名文件/);
+  assert.equal(h.data.get(path), '我的个人清单');
+  h.app.secretStorage.getSecret = () => null;
+  await auto(); assert.equal(h.notices.length, 3);
 });
 test('duplicate foreground/manual requests never start parallel runs', async () => {
   const h = await harness(); await Promise.all([h.plugin.sync(true), h.plugin.sync(true), h.plugin.sync(true)]);
