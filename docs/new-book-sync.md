@@ -23,25 +23,38 @@ continues from the confirmed block ID. If verification fails, the incremental
 queue retains the book. The next run checks what already exists before
 adding missing notes. The sync never blindly resends an uncertain append.
 
-Start-date policy:
+### Start dates
 
-1. Prefer a positive `startReadingTime` returned by the official gateway.
-2. If unavailable, use the earliest available personal note creation time or
-   reading-position timestamp accompanied by positive reading/listening time.
-3. Label the fallback in `Start Date Source` as an observed activity date, not a
-   guaranteed first-read date. The gateway does not expose a complete per-book
-   daily history; earlier activity predating the first sync may be unavailable.
-4. An explicit official start date replaces any differing local start date,
-   even if the local date is earlier or its provenance is unknown. When the
-   official start date is unavailable, keep the earliest observed fallback;
-   estimates never replace a date labelled as an explicit official start date.
-5. Derive `Year Started` from the date retained in Notion. Books with no start
-   time, personal notes, or positive reading/listening time stay undated.
+1. Read `book.startReadingTime` from the normal progress request. Earlier
+   syncs could label a later restart as official. Each scheduled batch checks
+   previously unverified dates, including those carrying the old label.
+   On success the queue stores a keyed digest of the book and confirmed day.
+   Subsequent batches skip history only when that day still matches one
+   official Notion page and progress reports the same day or omits the start.
+2. For new, estimated, unverified or conflicting starts, check
+   [single-book history](https://github.com/Tencent/WeChatReading/blob/main/skills/book.md)
+   with the exact `bookId`, including IDs of personal imports. Prefer
+   `readingBookDate`, then `readDetail.beginReadingDate`. If the two disagree
+   on the calendar day, leave the start fields unchanged. Daily time buckets
+   can begin later than the first read.
+3. An empty history preserves a verified date. For an unverified book, use
+   the explicit progress start if available. Otherwise retain the earliest
+   observed activity (a personal note or a position with positive reading
+   or listening time) and mark it as an estimate. Estimates can only fill a
+   blank date or move an earlier estimate back. Leave dates with custom
+   provenance, time components or ranges untouched.
+4. Keep `Year Started` aligned with the saved date. Fill `Start Date Source`
+   even if confirmation changes only the source. Date metadata belongs in
+   properties. The sync does not insert or remove paragraphs for date changes.
+5. A timeout, 5xx or rate limit on history defers further history requests
+   for this run. Honor the cooldown and continue with progress and notes.
+   Retry unresolved dates when the book next comes up. A long global
+   cooldown, authentication failure or mismatched book ID still stops the
+   affected work.
 
-The sync creates the `Start Date Source` text property if it is missing. Existing
-unlabelled historical dates keep their provenance unknown unless changed.
-Dates are interpreted in Asia/Shanghai. Invalid/missing timestamps are ignored;
-publication dates, import dates and zero-duration position records are not used.
+The sync creates the `Start Date Source` text property if it is missing.
+Dates use Asia/Shanghai. Ignore invalid or missing timestamps, publication
+dates, import dates and zero-duration position records.
 
 Run regression checks with `python -m unittest discover -s tests -q`.
 

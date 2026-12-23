@@ -135,10 +135,21 @@ class SyncQueue:
         )
         return [item for item, _, _ in selected]
 
-    def complete(self, book_id):
+    def _history_tag(self, key, day):
+        return self._digest("history", f"{key}:{day.isoformat()}")
+
+    def history_matches(self, book_id, day):
+        """The old Notion source label alone cannot confirm a history lookup."""
+        key, _ = self.selected[str(book_id)]
+        return day is not None and self.state["books"][key].get("history") == self._history_tag(key, day)
+
+    def complete(self, book_id, *, history_start=None):
         key, fingerprint = self.selected[str(book_id)]
-        self.state["books"][key] = {
+        record = self.state["books"][key]
+        record.update({
             "fingerprint": fingerprint,
             "checked": self.state["round"],
             "pending": 0,
-        }
+        })
+        if history_start is not None:
+            record["history"] = self._history_tag(key, history_start)

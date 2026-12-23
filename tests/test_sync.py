@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from weread_gateway import WeReadGateway, create_weread_client
+from weread_gateway import StartDate, WeReadGateway, WeReadRateLimitError, create_weread_client
 from weread_api import WeReadAPI
 import weread_notion_sync_api as sync
 from weread_notion_sync import build_props, build_update_props, upsert_page, index_weread_pages, weread_cover_book_id, archive_empty_weread_alias, changed_properties
@@ -191,6 +193,39 @@ class GatewayTests(unittest.TestCase):
                     self.api.call('/readdata/detail')
                 cooldown.assert_not_called()
 
+    def test_readinfo_limits_defer_only_dates_for_this_run(self):
+        notes = {'bookmarks': [{'createTime': 1735835400}], 'summary_reviews': []}
+        for code, body in [(499, {}), (499, {'errcode': -2014}), (429, {})]:
+            api = WeReadGateway('wrk-test')
+            api.session = Mock()
+            limited = self.response(body, code)
+            limited.headers = {'Retry-After': '90'}
+            api.session.post.side_effect = [limited, self.response({'book': {'progress': 35}})]
+            with self.subTest(code=code, body=body), patch.object(WeReadGateway, '_cool_down') as cooldown:
+                self.assertEqual(api.resolve_start('1', {}, notes), StartDate())
+                self.assertEqual(api.resolve_start('2', {}, notes), StartDate())
+                cooldown.assert_called_once_with(90)
+                self.assertEqual(api.get_read_info('2')['progress'], 35)
+                self.assertEqual(api.session.post.call_count, 2)
+                self.assertFalse(self.api.start_lookup_paused.is_set())
+
+    def test_unavailable_history_does_not_block_progress_or_invent_a_date(self):
+        for error in [requests.Timeout(), self.response({}, 503)]:
+            with self.subTest(error=error):
+                api = WeReadGateway('wrk-test')
+                api.session = Mock()
+                api.session.post.side_effect = [error, self.response({'book': {'progress': 10}})]
+                self.assertEqual(api.resolve_start('1', {'startReadingTime': 1735662600}, {}), StartDate())
+                self.assertEqual(api.get_read_info('2')['progress'], 10)
+                self.assertTrue(api.start_lookup_paused.is_set())
+
+    def test_global_backoff_is_not_swallowed_by_optional_date_lookup(self):
+        busy = self.response({}, 429)
+        busy.headers = {'Retry-After': '1800'}
+        self.api.session.post.return_value = busy
+        with self.assertRaises(WeReadRateLimitError):
+            self.api.resolve_start('1', {}, {'bookmarks': [], 'summary_reviews': []})
+
     def test_repeated_quota_error_fails(self):
         self.api.session.post.return_value = self.response({'errcode': -2014}, 499)
         with patch.object(WeReadGateway, '_cool_down'):
@@ -219,7 +254,7 @@ class GatewayTests(unittest.TestCase):
             self.api.call = Mock(side_effect=[
                 {'title': 'Book', 'wordCount': 550000, 'newRating': 98},
                 {'book': {'progress': percent, 'recordReadingTime': 0, 'updateTime': 1788798600}},
-                {'updated': [], 'chapters': []}, {'reviews': []},
+                {'updated': [], 'chapters': []}, {'reviews': []}, {},
             ])
             data = self.api.get_single_book_data('1')
             self.assertEqual(data['percent'], percent)
@@ -241,7 +276,7 @@ class GatewayTests(unittest.TestCase):
         self.api.call = Mock(side_effect=[
             {'title': 'Book', 'wordCount': 55000},
             {'book': {'progress': 28, 'finishTime': 1735749000}},
-            {'updated': [], 'chapters': []}, {'reviews': []},
+            {'updated': [], 'chapters': []}, {'reviews': []}, {},
         ])
         data = self.api.get_single_book_data('1')
         self.assertEqual((data['status'], data['percent'], data['current_page']), ('Read', 100, 100))
@@ -272,7 +307,7 @@ class GatewayTests(unittest.TestCase):
                     else:
                         item[location] = {'finishReading': flag}
                     self.api.call = Mock(side_effect=[info, {'book': progress},
-                        {'updated': [], 'chapters': []}, {'reviews': []}])
+                        {'updated': [], 'chapters': []}, {'reviews': []}, {}])
                     data = self.api.get_single_book_data('1', item)
                     self.assertEqual(data['status'], 'Read' if flag else 'Currently Reading')
                     self.assertEqual(data['percent'], 100 if flag else 98)
@@ -298,7 +333,7 @@ class GatewayTests(unittest.TestCase):
     def test_invalid_word_counts_do_not_invent_estimated_pages(self):
         for value in [None, -1, True, '10000', 3.5, 0, 120000]:
             with self.subTest(value=value):
-                self.api.call = Mock(side_effect=[{'title': 'Book', 'wordCount': value}, {'chapters': []}])
+                self.api.call = Mock(side_effect=[{'title': 'Book', 'wordCount': value}, {}, {'chapters': []}])
                 self.api.get_read_info = Mock(return_value={'progress': 0})
                 self.api.get_notes = Mock(return_value={'bookmarks': [], 'summary_reviews': []})
                 fields = self.api.get_single_book_data('book')
@@ -317,7 +352,7 @@ class GatewayTests(unittest.TestCase):
                 self.api.call = Mock(side_effect=[
                     {'title': 'Book', 'wordCount': 5500},
                     {'book': {'progress': 5, 'startReadingTime': value, 'updateTime': 1788798600}},
-                    {'updated': []}, {'reviews': []},
+                    {'updated': []}, {'reviews': []}, {},
                 ])
                 fields = self.api.get_single_book_data('1')
                 if value == 1735662600:  # 2024-12-31 16:30 UTC = 2025 in Shanghai
@@ -335,10 +370,11 @@ class GatewayTests(unittest.TestCase):
                     {'chapterUid': 7, 'title': 'Chapter 3', 'wordCount': 181028},
                     {'chapterUid': 9, 'title': 'End', 'wordCount': 0},
                 ]}])
-                self.api.get_read_info = Mock(return_value={'progress': 6, 'chapterUid': uid})
+                self.api.get_read_info = Mock(return_value={
+                    'progress': 6, 'chapterUid': uid, 'startReadingTime': 1735662600})
                 self.api.get_notes = Mock(return_value={'bookmarks': [], 'summary_reviews': [],
                     'chapter_info': {7: {'chapterUid': 7, 'title': 'Old title', 'wordCount': 999}}})
-                fields = self.api.get_single_book_data('book')
+                fields = self.api.get_single_book_data('book', verified_start=datetime(2025, 1, 1).date())
                 self.assertEqual(fields['total_words'], 181345)
                 self.assertEqual(fields['total_page'], 330)
                 self.assertEqual(fields['current_page'], 20)
@@ -349,7 +385,7 @@ class GatewayTests(unittest.TestCase):
     def test_incomplete_directory_does_not_publish_partial_word_total(self):
         for count in [None, True, -1, '100', 2.5]:
             with self.subTest(count=count):
-                self.api.call = Mock(side_effect=[{'title': 'Book'}, {'chapters': [
+                self.api.call = Mock(side_effect=[{'title': 'Book'}, {}, {'chapters': [
                     {'chapterUid': 1, 'wordCount': 5500}, {'chapterUid': 2, 'wordCount': count}
                 ]}])
                 self.api.get_read_info = Mock(return_value={'progress': 0})
@@ -382,6 +418,91 @@ class GatewayTests(unittest.TestCase):
                     self.assertEqual(props['Start Date Source']['rich_text'][0]['text']['content'], source)
                 else:
                     self.assertNotIn('Date Started', props)
+
+    def test_official_start_from_single_book_detail(self):
+        first = 1735662600  # 2025-01-01 in Shanghai
+        for detail in [
+            {'showDetail': 0, 'readingBookDate': first},
+            {'readingBookDate': 0, 'readDetail': {'beginReadingDate': first}},
+            {'readingBookDate': first, 'readDetail': {'beginReadingDate': first + 30,
+             'data': [{'readDate': first + 86400, 'readTime': 90}]}},
+        ]:
+            with self.subTest(detail=detail):
+                self.api.call = Mock(side_effect=[
+                    {'title': 'Imported', 'wordCount': 800},
+                    {'book': {'progress': 1, 'startReadingTime': 0}},
+                    {'updated': [{'createTime': first - 86400}]}, {'reviews': []}, detail,
+                ])
+                fields = self.api.get_single_book_data('CB_import')
+                self.api.call.assert_called_with('/book/readinfo', bookId='CB_import')
+                self.assertEqual(fields['started_at'].date().isoformat(), '2025-01-01')
+                self.assertEqual(fields['year_started'], 2025)
+                self.assertEqual(fields['start_date_source'], '微信读书开始时间')
+                self.assertEqual(fields['history_start'], fields['started_at'].date())
+                self.assertEqual(len(fields['bookmarks']), 1)
+
+    def test_skip_detail_for_verified_page_with_matching_or_missing_start(self):
+        verified = datetime(2025, 1, 1).date()
+        for progress, source in [
+            ({'progress': 1, 'startReadingTime': 1735662600}, '微信读书开始时间'),
+            ({'progress': 1, 'startReadingTime': 0, 'readingTime': 10, 'updateTime': 1735662600}, None),
+        ]:
+            with self.subTest(progress=progress):
+                self.api.call = Mock(side_effect=[
+                    {'title': 'Book', 'wordCount': 800}, {'book': progress},
+                    {'updated': []}, {'reviews': []},
+                ])
+                fields = self.api.get_single_book_data('1', verified_start=verified)
+                self.assertEqual(self.api.call.call_count, 4)
+                self.assertEqual(fields['start_date_source'], source)
+                if source is None:
+                    self.assertIsNone(fields['started_at'])
+
+    def test_historical_start_alone_does_not_change_shelf_status(self):
+        self.api.call = Mock(side_effect=[
+            {'title': 'Book', 'wordCount': 500}, {'book': {'progress': 0}},
+            {'updated': []}, {'reviews': []}, {'readingBookDate': 1735662600},
+        ])
+        fields = self.api.get_single_book_data('1')
+        self.assertIsNotNone(fields['history_start'])
+        self.assertEqual(fields['status'], 'To Be Read')
+
+    def test_untrusted_dates_and_daily_buckets_cannot_establish_an_official_start(self):
+        for value in [None, 0, 1, True, 'invalid', float('nan'), 1735662600000, 4102444800]:
+            with self.subTest(value=value):
+                self.api.call = Mock(return_value={
+                    'readingBookDate': value, 'readDetail': {'beginReadingDate': value,
+                    'data': [{'readDate': 1735662600, 'readTime': 15}]}})
+                notes = {'bookmarks': [], 'summary_reviews': []}
+                self.assertEqual(self.api.resolve_start('1', {'startReadingTime': value}, notes), StartDate())
+
+    def test_single_book_history_overrides_a_restart_and_survives_missing_history(self):
+        notes = {'bookmarks': [], 'summary_reviews': []}
+        earlier, later = 1735662600, 1735835400
+        first = self.api.timestamp(earlier)
+        progress = {'startReadingTime': later}
+        self.api.call = Mock(return_value={'readingBookDate': earlier,
+            'readDetail': {'beginReadingDate': earlier}})
+        for stored in (None, first.date()):
+            with self.subTest(stored=stored):
+                self.assertEqual(self.api.resolve_start('1', progress, notes, verified_start=stored),
+                                 StartDate(first, '微信读书开始时间', from_history=True))
+        self.api.call.return_value = {}
+        self.assertEqual(self.api.resolve_start('1', progress, notes, verified_start=first.date()),
+                         StartDate())
+        self.assertEqual(self.api.resolve_start('1', progress, notes),
+                         StartDate(self.api.timestamp(later), '微信读书开始时间'))
+
+    def test_readinfo_rejects_other_books_and_does_not_guess_on_conflict(self):
+        notes = {'bookmarks': [{'createTime': 1735662600}], 'summary_reviews': []}
+        for payload in [{'bookId': '2'}, {'book': {'bookId': '2'}},
+                        {'readDetail': {'bookId': '2'}}, {'readDetail': []}]:
+            self.api.call = Mock(return_value=payload)
+            with self.subTest(payload=payload), self.assertRaises(RuntimeError):
+                self.api.resolve_start('1', {}, notes)
+        self.api.call = Mock(return_value={
+            'readingBookDate': 1735662600, 'readDetail': {'beginReadingDate': 1735835400}})
+        self.assertEqual(self.api.resolve_start('1', {}, notes), StartDate())
 
     def test_review_pagination_and_dedup(self):
         self.api.call = Mock(side_effect=[
@@ -752,6 +873,52 @@ class SyncTests(unittest.TestCase):
                 if changed:
                     self.assertEqual(props['Date Started']['date']['start'], expected)
                     self.assertEqual(props['Start Date Source']['rich_text'][0]['text']['content'], official)
+
+    def test_official_confirmation_only_fills_the_source_once(self):
+        schema = {'Date Started': {'type': 'date'}, 'Year Started': {'type': 'select'},
+                  'Start Date Source': {'type': 'rich_text'}}
+        fields = {'started_at': datetime(2025, 1, 1), 'start_date_source': '微信读书开始时间'}
+        for old in ('', '最早可核验阅读记录（替代）', '微信读书开始时间', 'Personal annotation'):
+            with self.subTest(source=old):
+                page = {'properties': {'Date Started': {'date': {'start': '2025-01-01'}},
+                        'Year Started': {'select': {'name': '2025'}},
+                        'Start Date Source': {'rich_text': [{'plain_text': old}]}}}
+                props = build_update_props(Mock(), 'p', schema, fields, existing_page=page)
+                delta = changed_properties(page['properties'], props)
+                if old in ('', '最早可核验阅读记录（替代）'):
+                    self.assertEqual(list(delta), ['Start Date Source'])
+                    self.assertEqual(delta['Start Date Source']['rich_text'][0]['text']['content'],
+                                     '微信读书开始时间')
+                else:
+                    self.assertEqual(delta, {})
+                expected = datetime(2025, 1, 1).date() if old == '微信读书开始时间' else None
+                self.assertEqual(sync.verified_start_date([page]), expected)
+                self.assertIsNone(sync.verified_start_date([page, page]))
+                page['properties']['Date Started']['date'] = None
+                self.assertIsNone(sync.verified_start_date([page]))
+
+    def test_date_sync_leaves_custom_provenance_and_precise_dates_alone(self):
+        schema = {'Date Started': {'type': 'date'}, 'Year Started': {'type': 'select'},
+                  'Start Date Source': {'type': 'rich_text'}}
+        for old, value in [
+            ('Personal note', {'start': '2024-01-01'}),
+            ('微信读书开始时间', {'start': '2024-01-01', 'end': '2024-01-02'}),
+            ('微信读书开始时间', {'start': '2024-01-01T09:10:11+08:00'}),
+        ]:
+            with self.subTest(old=old, value=value):
+                page = {'properties': {'Date Started': {'date': value},
+                        'Start Date Source': {'rich_text': [{'plain_text': old}]}}}
+                fields = {'started_at': datetime(2025, 1, 1), 'start_date_source': '微信读书开始时间'}
+                self.assertIsNone(sync.verified_start_date([page]))
+                self.assertEqual(build_update_props(Mock(), 'p', schema, fields, existing_page=page), {})
+
+    def test_unverified_estimate_cannot_change_an_unlabelled_existing_day(self):
+        schema = {'Date Started': {'type': 'date'}, 'Year Started': {'type': 'select'},
+                  'Start Date Source': {'type': 'rich_text'}}
+        page = {'properties': {'Date Started': {'date': {'start': '2025-01-01'}}}}
+        fields = {'started_at': datetime(2024, 8, 2), 'start_date_source': '最早可核验阅读记录（替代）'}
+        self.assertEqual(build_update_props(Mock(), 'p', schema, fields, existing_page=page),
+                         {'Year Started': {'select': {'name': '2025'}}})
 
     def test_new_book_is_created_once_and_later_activity_keeps_start(self):
         schema = {'Title': {'type': 'title'}, 'Date Started': {'type': 'date'}, 'Year Started': {'type': 'select'}, 'Start Date Source': {'type': 'rich_text'}}

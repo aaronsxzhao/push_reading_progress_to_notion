@@ -132,6 +132,8 @@ STATUS_READ = env("STATUS_READ", "Read")
 
 # Source identifier
 SOURCE_WEREAD = env("SOURCE_WEREAD", "WeRead")
+OFFICIAL_START = "微信读书开始时间"
+OBSERVED_START = "最早可核验阅读记录（替代）"
 
 # WeRead Chinese category → English genre mapping.
 # Each Chinese category maps to a list of English genre tags (multi-select).

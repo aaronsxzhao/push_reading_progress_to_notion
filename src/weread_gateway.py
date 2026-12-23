@@ -10,12 +10,13 @@ import json
 import hashlib
 import tempfile
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple, Optional
 
 import requests
 
-from config import env, translate_genres
+from config import OFFICIAL_START, OBSERVED_START, env, translate_genres
 from weread_identity import book_id_string, is_store_book, public_cover_book_id, verify_book_response
 
 GATEWAY = "https://i.weread.qq.com/api/agent/gateway"
@@ -25,6 +26,16 @@ CST = timezone(timedelta(hours=8))
 
 class WeReadRateLimitError(RuntimeError):
     """The official gateway is still rate limiting after bounded retries."""
+
+
+class HistoryUnavailable(RuntimeError):
+    """The optional history lookup can wait for another sync."""
+
+
+class StartDate(NamedTuple):
+    timestamp: Optional[datetime] = None
+    source: Optional[str] = None
+    from_history: bool = False
 
 
 class WeReadGateway:
@@ -74,16 +85,21 @@ class WeReadGateway:
         self.request_count = 0
         self.skipped_note_requests = 0
         self.metadata_cache_hits = 0
+        self.start_lookup_paused = Event()
         self._upgrade_reported = False
 
     def call(self, api_name, **params):
         payload = {**params, "api_name": api_name, "skill_version": SKILL_VERSION}
         for attempt in range(4):
             self._wait_for_slot()
+            if api_name == "/book/readinfo" and self.start_lookup_paused.is_set():
+                raise HistoryUnavailable()
             self.request_count += 1
             try:
                 response = self.session.post(GATEWAY, json=payload, timeout=30)
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if api_name == "/book/readinfo":
+                    raise HistoryUnavailable("history connection failed") from None
                 if attempt == 3:
                     raise RuntimeError(f"WeRead {api_name}: connection failed after four attempts") from None
                 time.sleep(2 ** attempt)
@@ -108,7 +124,7 @@ class WeReadGateway:
                     self._upgrade_reported = True
             limited = response.status_code == 429 or any(code in (-2014, "-2014") for code in codes)
             # Statistics can also return HTTP 499 without a business error code.
-            transient_stats = (api_name == "/readdata/detail" and response.status_code == 499
+            transient_stats = (api_name in {"/readdata/detail", "/book/readinfo"} and response.status_code == 499
                                and all(code in (None, 0, "0") for code in codes))
             if limited or transient_stats:
                 if attempt < 3:
@@ -129,10 +145,14 @@ class WeReadGateway:
                     print(f"[API] {api_name} {reason} (HTTP {response.status_code}); "
                           f"waiting {delay:g} seconds and slowing subsequent requests")
                     self._cool_down(delay)
+                    if api_name == "/book/readinfo":
+                        raise HistoryUnavailable(reason)
                     continue
                 if transient_stats:
                     raise RuntimeError("WeRead statistics returned HTTP 499 after four attempts")
                 raise WeReadRateLimitError("WeRead request quota exceeded after retries; try again later")
+            if api_name == "/book/readinfo" and response.status_code >= 500:
+                raise HistoryUnavailable(f"HTTP {response.status_code}")
             if response.status_code >= 500 and attempt < 3:
                 time.sleep(2 ** attempt)
                 continue
@@ -323,32 +343,75 @@ class WeReadGateway:
                                                 ("title", "author", "wordCount", "category", "cover") if field in info}})
         return info
 
-    def get_single_book_data(self, book_id, book_item=None, *, overview=None, use_cache=False):
+    @classmethod
+    def start_timestamp(cls, value):
+        # Reject epoch placeholders, millisecond values and future starts.
+        stamp = cls.timestamp(value)
+        if stamp and stamp.year >= 2000 and value <= time.time() + 300:
+            return stamp
+        return None
+
+    def resolve_start(self, book_id, progress, notes, *, verified_start=None, check_history=False):
+        # A progress snapshot may report a later restart. Confirm new dates
+        # against the single-book history before accepting them.
+        position_start = self.start_timestamp(progress.get("startReadingTime"))
+        if verified_start and not check_history:
+            if not position_start:
+                return StartDate()
+            if position_start.date() == verified_start:
+                return StartDate(position_start, OFFICIAL_START)
+
+        # Daily buckets may start years after the first read. Only the explicit
+        # start fields qualify as official, even when showDetail is disabled.
+        if self.start_lookup_paused.is_set():
+            return StartDate()
+        try:
+            info = self.call("/book/readinfo", bookId=book_id)
+        except HistoryUnavailable as error:
+            self.start_lookup_paused.set()
+            print(f"[API] Deferring further start-date lookups for this run ({error})")
+            return StartDate()
+        verify_book_response(book_id, info, "/book/readinfo")
+        if isinstance(info.get("book"), dict):
+            verify_book_response(book_id, info["book"], "/book/readinfo")
+        detail = info.get("readDetail")
+        if detail is None:
+            detail = {}
+        if not isinstance(detail, dict):
+            raise RuntimeError("WeRead /book/readinfo: invalid readDetail")
+        verify_book_response(book_id, detail, "/book/readinfo")
+        primary = self.start_timestamp(info.get("readingBookDate"))
+        first = self.start_timestamp(detail.get("beginReadingDate"))
+        if primary and first and primary.date() != first.date():
+            print("[API] Conflicting official start dates; leaving start fields unchanged")
+            return StartDate()
+        if primary or first:
+            return StartDate(primary or first, OFFICIAL_START, from_history=True)
+        if verified_start:
+            # An empty history does not refute an already verified date.
+            return StartDate()
+        if position_start:
+            return StartDate(position_start, OFFICIAL_START)
+
+        observed = self.observed_start(progress, notes)
+        return StartDate(observed, OBSERVED_START) if observed else StartDate()
+
+    def observed_start(self, progress, notes):
+        note_items = notes["bookmarks"] + [item["review"] for item in notes["summary_reviews"]]
+        candidates = [self.start_timestamp(note.get("createTime")) for note in note_items]
+        has_duration = any(type(v) in (int, float) and math.isfinite(v) and v > 0
+                           for v in (progress.get("readingTime"), progress.get("ttsTime"),
+                                     progress.get("recordReadingTime")))
+        if has_duration:
+            candidates.append(self.start_timestamp(progress.get("updateTime")))
+        return min((date for date in candidates if date), default=None)
+
+    def get_single_book_data(self, book_id, book_item=None, *, overview=None, use_cache=False,
+                             verified_start=None, check_history=False):
         info = self.get_book_info(book_id, book_item, use_cache)
         progress = self.get_read_info(book_id)
         notes = self.get_notes(book_id, overview)
         percent = progress["progress"]  # 1 means 1%, never 100%.
-        # Observed optional gateway field, absent from the abbreviated skill docs.
-        # Zero means unavailable. User-approved fallback uses observed activity,
-        # explicitly labelled as an estimate rather than a true first-read date.
-        started_at = self.timestamp(progress.get("startReadingTime"))
-        start_source = "微信读书开始时间" if started_at else None
-        if not started_at:
-            candidates = []
-            note_items = notes["bookmarks"] + [item["review"] for item in notes["summary_reviews"]]
-            for note in note_items:
-                created = self.timestamp(note.get("createTime"))
-                if created:
-                    candidates.append(created)
-            has_reading = any(isinstance(progress.get(key), (int, float))
-                              and not isinstance(progress.get(key), bool) and progress[key] > 0
-                              for key in ("readingTime", "ttsTime", "recordReadingTime"))
-            observed = self.timestamp(progress.get("updateTime")) if has_reading else None
-            if observed:
-                candidates.append(observed)
-            if candidates:
-                started_at = min(candidates)
-                start_source = "最早可核验阅读记录（替代）"
         finished_at = self.timestamp(progress.get("finishTime"))
         # A user can mark a book finished before the last chapter (for example,
         # before appendices). The shelf flag is independent of reading position.
@@ -358,8 +421,14 @@ class WeReadGateway:
                               for source in completion_sources)
         if finished_at or marked_finished:
             percent = 100
-        status = ("Read" if percent == 100 else "Currently Reading"
-                  if percent > 0 or progress.get("isStartReading") or started_at else "To Be Read")
+        start = self.resolve_start(book_id, progress, notes, verified_start=verified_start,
+                                   check_history=check_history)
+        started_at = start.timestamp
+        # A history lookup (or its deferral) must not change a shelf status.
+        active = (percent > 0 or progress.get("isStartReading")
+                  or self.start_timestamp(progress.get("startReadingTime"))
+                  or self.observed_start(progress, notes))
+        status = "Read" if percent == 100 else "Currently Reading" if active else "To Be Read"
         total_words = info.get("wordCount")
         if isinstance(total_words, bool) or not isinstance(total_words, int) or total_words < 0:
             total_words = None
@@ -387,7 +456,8 @@ class WeReadGateway:
             "last_read_at": self.timestamp(progress.get("updateTime")),
             "date_finished": finished_at, "cover_image": info.get("cover"),
             "genre": genres, "rating": None, "year_started": started_at.year if started_at else None,
-            "start_date_source": start_source,
+            "start_date_source": start.source,
+            "history_start": started_at.date() if start.from_history else None,
             **notes,
             "read_info": progress, "reading_time_seconds": seconds,
             "reading_time": f"{seconds // 3600}时{seconds % 3600 // 60}分" if seconds is not None else None,

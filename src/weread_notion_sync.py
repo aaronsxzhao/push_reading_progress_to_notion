@@ -39,6 +39,7 @@ from weread_identity import (
 )
 from notion_client import Client
 from dateutil import parser as dtparser
+from dateutil.tz import gettz
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
@@ -66,6 +67,8 @@ from config import (
     STATUS_READING,
     STATUS_READ,
     SOURCE_WEREAD,
+    OFFICIAL_START,
+    OBSERVED_START,
 )
 
 NOTION_TOKEN = env("NOTION_TOKEN")
@@ -393,6 +396,34 @@ def build_props(db_props: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, A
 
     return props
 
+def start_date_changes(db_props, fields, page):
+    """Resolve the saved day, year and provenance together, without touching page content."""
+    date_prop = page.get("properties", {}).get(PROP_STARTED_AT, {}).get("date") or {}
+    old_source = _page_text(page, "Start Date Source")
+    raw = date_prop.get("start")
+    if (old_source not in ("", OFFICIAL_START, OBSERVED_START)
+            or date_prop.get("end") or (raw and "T" in raw)):
+        # Custom provenance, ranges and timestamps may contain manual data.
+        return {}
+    existing = dtparser.parse(raw).date() if raw else None
+    incoming = fields["started_at"]
+    day = incoming.date() if hasattr(incoming, "date") else dtparser.parse(str(incoming)).date()
+    source = fields.get("start_date_source")
+    if existing and source != OFFICIAL_START:
+        if old_source == OFFICIAL_START or (source == OBSERVED_START and not old_source):
+            day = existing
+        else:
+            day = min(existing, day)
+
+    props = build_props(db_props, {"year_started": day.year})
+    if existing != day:
+        props[PROP_STARTED_AT] = {"date": {"start": day.isoformat()}}
+    if (source and (existing != day or (source == OFFICIAL_START and old_source != source))
+            and db_props.get("Start Date Source", {}).get("type") == "rich_text"):
+        props["Start Date Source"] = {"rich_text": [{"text": {"content": source}}]}
+    return props
+
+
 def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], fields: Dict[str, Any], *, existing_page=None) -> Dict[str, Any]:
     """Update reading fields, preferring explicit official dates over local history."""
     # Read before constructing any update; failure must never downgrade a book.
@@ -490,24 +521,7 @@ def build_update_props(notion: Client, page_id: str, db_props: Dict[str, Any], f
         # A failed read must stop the update, not overwrite an unknown existing date.
         if existing_page is None:
             existing_page = notion.pages.retrieve(page_id=page_id)
-        date_prop = existing_page.get("properties", {}).get(PROP_STARTED_AT, {}).get("date")
-        from dateutil import parser as dtparser
-        incoming = fields["started_at"]
-        incoming_date = incoming.date() if hasattr(incoming, "date") else dtparser.parse(str(incoming)).date()
-        existing_date = dtparser.parse(date_prop["start"]).date() if date_prop and date_prop.get("start") else None
-        source_prop = existing_page.get("properties", {}).get("Start Date Source", {})
-        old_source = "".join(item.get("plain_text", item.get("text", {}).get("content", "")) for item in source_prop.get("rich_text", []))
-        effective_date = min(existing_date, incoming_date) if existing_date else incoming_date
-        if existing_date and old_source == "微信读书开始时间" and fields.get("start_date_source") == "最早可核验阅读记录（替代）":
-            effective_date = existing_date
-        if fields.get("start_date_source") == "微信读书开始时间":
-            effective_date = incoming_date
-        if existing_date != effective_date:
-            props[PROP_STARTED_AT] = {"date": {"start": effective_date.isoformat()}}
-        if fields.get("start_date_source") and db_props.get("Start Date Source", {}).get("type") == "rich_text":
-            if existing_date != effective_date or (old_source and effective_date == incoming_date and fields["start_date_source"] == "微信读书开始时间"):
-                props["Start Date Source"] = {"rich_text": [{"text": {"content": fields["start_date_source"]}}]}
-        props.update(build_props(db_props, {"year_started": effective_date.year}))
+        props.update(start_date_changes(db_props, fields, existing_page))
 
     # Update total_page if available
     if fields.get("total_page") is not None and prop_exists(db_props, PROP_TOTAL_PAGE):
@@ -644,6 +658,22 @@ def is_weread_page(page):
 def _page_text(page, name, kind="rich_text"):
     return "".join(item.get("plain_text", item.get("text", {}).get("content", ""))
                    for item in page.get("properties", {}).get(name, {}).get(kind, []))
+
+
+def verified_start_date(pages):
+    """Only trust a single indexed WeRead page with a dated official source."""
+    if len(pages) != 1 or _page_text(pages[0], "Start Date Source") != OFFICIAL_START:
+        return None
+    value = pages[0]["properties"].get(PROP_STARTED_AT, {}).get("date") or {}
+    if value.get("end") or "T" in str(value.get("start")):
+        return None
+    try:
+        day = datetime.fromisoformat(value.get("start", "")).date()
+    except (TypeError, ValueError):
+        return None
+    if day.year >= 2000 and day <= datetime.now(gettz("Asia/Shanghai")).date():
+        return day
+    return None
 
 
 def weread_cover_book_id(page):

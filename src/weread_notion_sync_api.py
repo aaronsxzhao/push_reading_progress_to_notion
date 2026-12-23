@@ -25,7 +25,7 @@ import hashlib
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from threading import Event, Lock
 
 # Force unbuffered output for real-time logs (important for GitHub Actions)
 if os.environ.get("PYTHONUNBUFFERED") != "1":
@@ -67,7 +67,7 @@ from config import (
 # Reuse Notion helpers
 from weread_notion_sync import (
     get_db_properties, prop_exists, build_props, find_page_by_title, upsert_page, index_weread_pages,
-    is_weread_page, weread_cover_book_id
+    verified_start_date, is_weread_page, weread_cover_book_id
 )
 
 
@@ -715,6 +715,8 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
     
     # Thread-safe printing lock
     print_lock = Lock()
+    # Manual full scans use a separate client for each worker.
+    start_lookup_paused = Event()
     
     def process_single_book(book_item_with_index):
         """Process a single book - designed for parallel execution"""
@@ -738,13 +740,17 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
             with print_lock:
                 print(f"[{i}/{total_to_process}] 📖 Processing book {book_id}...")
 
+            matching_pages = existing_by_book_id.get(str(book_id), [])
             if queue is not None:
+                verified_start = verified_start_date(matching_pages)
                 overview = notebooks.get(str(book_id), zero_notes) if trust_notes else None
                 book_data = client.get_single_book_data(
                     str(book_id), book_item,
                     overview=overview if (str(book_id) != audit_notes and str(book_id) in existing_by_book_id
                                           and str(book_id) not in queue.recovery_ids) else None,
                     use_cache=True,
+                    verified_start=verified_start,
+                    check_history=not queue.history_matches(book_id, verified_start),
                 )
                 if overview is not None and str(book_id) == audit_notes:
                     bookmarks = book_data.get("bookmarks", [])
@@ -756,7 +762,12 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
                         print("[API] Notebook counts disagreed with the detailed read; using full note reads")
             else:
                 thread_client = create_weread_client(current_cookies, auto_refresh=False)
-                book_data = thread_client.get_single_book_data(book_id, book_item)
+                options = {}
+                if isinstance(thread_client, WeReadGateway):
+                    thread_client.start_lookup_paused = start_lookup_paused
+                    options["verified_start"] = verified_start_date(matching_pages)
+                    options["check_history"] = True
+                book_data = thread_client.get_single_book_data(book_id, book_item, **options)
 
             if book_data:
                 book_data["book_id"] = str(book_id)
@@ -784,7 +795,7 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
                 
                 # Sync to Notion - get page ID and whether it's new
                 page_id, is_new = upsert_page(notion, database_id, db_props, book_data,
-                                             matching_pages=existing_by_book_id.get(str(book_id), []))
+                                             matching_pages=matching_pages)
                 
                 # Add bookmarks, reviews, quotes, and callouts as blocks
                 if page_id and (book_data.get("bookmarks") or book_data.get("summary_reviews") or 
@@ -884,7 +895,7 @@ def sync_books_from_api(notion: Client, database_id: str, db_props: Dict[str, An
             if result["success"]:
                 synced_count += 1
                 if queue is not None:
-                    queue.complete(book_id)
+                    queue.complete(book_id, history_start=result["book_data"].get("history_start"))
                     if synced_count % 4 == 0 and processed_count < total_to_process:
                         state_store.save(queue.state)
                 book_data = result["book_data"]

@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stdout
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -92,6 +93,58 @@ class SyncQueueTests(unittest.TestCase):
         self.assertEqual(set(payload), {STATE_FILE})
         for value in ("personal-book-id", "Title", str(NOW), "wrk-synthetic", "test-token"):
             self.assertNotIn(value, payload[STATE_FILE]["content"])
+
+    def test_history_confirmation_is_private_and_bound_to_the_book_and_saved_day(self):
+        catalog = [book("private-id-a"), book("private-id-b")]
+        day = date(2024, 2, 3)
+        queue = self.queue()
+        queue.plan(catalog, {}, ids(catalog), now=NOW)
+        for book_id in ids(catalog):
+            self.assertFalse(queue.history_matches(book_id, day))
+            queue.complete(book_id, history_start=day)
+        tags = [item["history"] for item in self.state["books"].values()]
+        self.assertNotEqual(*tags)
+        for value in ("private-id", day.isoformat()):
+            self.assertNotIn(value, str(self.state))
+        for _ in range(2):
+            queue = self.queue()
+            queue.plan(catalog, {}, ids(catalog), now=NOW)
+            for book_id in ids(catalog):
+                self.assertTrue(queue.history_matches(book_id, day))
+                self.assertFalse(queue.history_matches(book_id, None))
+                self.assertFalse(queue.history_matches(book_id, date(2024, 2, 4)))
+                queue.complete(book_id)
+
+    def test_legacy_official_start_is_rechecked_after_deferral_then_cached(self):
+        api = WeReadGateway("wrk-synthetic")
+        api.get_sync_books = Mock(return_value=({"notebooks_by_book_id": {}},
+                                               [{"bookId": "1", "title": "Book"}], []))
+        api.get_book_info = Mock(return_value={"title": "Book", "wordCount": 100})
+        api.get_read_info = Mock(return_value={"progress": 0, "startReadingTime": 1735835400})
+        api.get_notes = Mock(return_value={"bookmarks": [], "summary_reviews": []})
+        api.call = Mock(return_value={"readingBookDate": 1735662600})
+        store = Mock()
+        store.load.return_value = self.state
+        page = {"properties": {"Date Started": {"date": {"start": "2025-01-03"}},
+                               "Start Date Source": {"rich_text": [{"plain_text": "微信读书开始时间"}]}}}
+        settings = {"WEREAD_INCREMENTAL_SYNC": "1", "WEREAD_API_KEY": "wrk-synthetic", "WEREAD_BOOK_IDS": ""}
+        with patch.dict(os.environ, settings), \
+             patch.object(sync, "create_weread_client", return_value=api), \
+             patch.object(sync, "GistSyncState", return_value=store), \
+             patch.object(sync, "index_weread_pages", return_value={"1": [page]}), \
+             patch.object(sync, "upsert_page", return_value=("page", False)) as upsert:
+            api.start_lookup_paused.set()
+            sync.sync_books_from_api(Mock(), "db", {}, "")
+            self.assertNotIn("history", next(iter(self.state["books"].values())))
+            self.assertIsNone(upsert.call_args.args[3]["started_at"])
+            api.start_lookup_paused.clear()
+            sync.sync_books_from_api(Mock(), "db", {}, "")
+            self.assertEqual(upsert.call_args.args[3]["history_start"], date(2025, 1, 1))
+            page["properties"]["Date Started"]["date"]["start"] = "2025-01-01"
+            api.get_read_info.return_value = {"progress": 0, "readingTime": 3, "updateTime": 1735835400}
+            sync.sync_books_from_api(Mock(), "db", {}, "")
+            self.assertEqual(upsert.call_args.args[3]["status"], "Currently Reading")
+            self.assertEqual(api.call.call_count, 1)
 
     def test_rate_limit_stops_reads_and_persists_failed_and_unstarted_books(self):
         catalog = [book("done"), book("limited"), book("waiting")]
